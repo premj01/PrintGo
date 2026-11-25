@@ -1,14 +1,16 @@
 import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { STORAGE_KEYS } from "@/config/constants";
+import PrintingStatusPage from "@/pages/PrintingStatusPage";
 import PaymentPage from "@/pages/PaymentPage";
 import CustomerBill from "@/components/CustomerBill";
 import { useAutomaticPrint } from "@/hooks/useAutomaticPrint";
 import type { MergedPdfMeta, RazorpayCheckoutOptions } from "@/types";
 
 const service = vi.hoisted(() => ({
+    getBillRecipient: vi.fn(), createPrintStatusStream: vi.fn(),
     checkDownloadStatus: vi.fn(), startPrint: vi.fn(), sendCustomerBill: vi.fn(),
     createPaymentOrder: vi.fn(), verifyPayment: vi.fn(), uploadMergedPdf: vi.fn(),
 }));
@@ -19,7 +21,10 @@ let checkout: RazorpayCheckoutOptions;
 
 beforeEach(() => {
     vi.clearAllMocks();
+    service.getBillRecipient.mockResolvedValue(null);
+    service.createPrintStatusStream.mockReturnValue({ close: vi.fn() });
     localStorage.clear();
+    localStorage.setItem(STORAGE_KEYS.TOKEN, "token");
     localStorage.setItem(STORAGE_KEYS.KIOSK_SESSION, "session-test");
     localStorage.setItem(STORAGE_KEYS.MERGED_PDF_META, JSON.stringify(meta));
     localStorage.setItem(STORAGE_KEYS.UPLOADED_FILE_NAME, "uploaded.pdf");
@@ -36,7 +41,7 @@ beforeEach(() => {
 afterEach(cleanup);
 
 async function pay() {
-    render(<StrictMode><MemoryRouter><PaymentPage /></MemoryRouter></StrictMode>);
+    render(<StrictMode><MemoryRouter><Routes><Route path="/" element={<PaymentPage />} /><Route path="/printing" element={<PrintingStatusPage />} /></Routes></MemoryRouter></StrictMode>);
     const button = await screen.findByRole("button", { name: "Pay Rs 11" });
     await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false));
     fireEvent.click(button);
@@ -49,11 +54,10 @@ describe("payment, printing, and bill popup", () => {
         let finishPrint!: (value: { success: boolean }) => void;
         service.startPrint.mockImplementation(() => new Promise(resolve => { finishPrint = resolve; }));
         await pay();
-        expect(await screen.findByRole("dialog")).toBeTruthy();
+        expect(await screen.findByRole("heading", { name: "Print status" })).toBeTruthy();
+        expect(screen.queryByRole("dialog")).toBeNull();
         expect(service.startPrint).toHaveBeenCalledOnce();
         expect(service.startPrint).toHaveBeenCalledWith(expect.objectContaining({ fileKey: "uploaded.pdf", printMeta: meta }));
-        fireEvent.click(screen.getByRole("button", { name: "Close bill popup" }));
-        expect(screen.queryByRole("dialog")).toBeNull();
         fireEvent.click(screen.getByRole("button", { name: "Send me bill" }));
         fireEvent.change(screen.getByLabelText("Email address"), { target: { value: "customer@example.com" } });
         fireEvent.click(screen.getByRole("button", { name: "Send bill" }));
@@ -61,6 +65,10 @@ describe("payment, printing, and bill popup", () => {
         expect(service.sendCustomerBill).toHaveBeenCalledWith({ email: "customer@example.com", sessionId: "session-test", paymentId: "pay-test" });
         expect(service.startPrint).toHaveBeenCalledOnce();
         expect(localStorage.getItem(STORAGE_KEYS.BILL_EMAIL)).toBe("customer@example.com");
+        fireEvent.click(screen.getByRole("button", { name: "Close bill popup" }));
+        fireEvent.click(screen.getByRole("button", { name: "Send me bill" }));
+        await screen.findByText(/Bill already sent to customer@example.com/);
+        expect(service.sendCustomerBill).toHaveBeenCalledOnce();
         await act(async () => finishPrint({ success: true }));
     });
 
@@ -74,7 +82,7 @@ describe("payment, printing, and bill popup", () => {
 
     it("restores a previously paid job without charging or starting it a second time", async () => {
         service.checkDownloadStatus.mockResolvedValue({ success: true, s3UploadStatus: "uploaded", isDownloaded: true, isPrintStarted: true, paymentStatus: "success", paymentId: "pay-test" });
-        render(<StrictMode><MemoryRouter><PaymentPage /></MemoryRouter></StrictMode>);
+        render(<StrictMode><MemoryRouter><Routes><Route path="/" element={<PaymentPage />} /><Route path="/printing" element={<PrintingStatusPage />} /></Routes></MemoryRouter></StrictMode>);
         await screen.findByRole("button", { name: "Send me bill" });
         expect(service.startPrint).not.toHaveBeenCalled();
         expect(screen.queryByRole("button", { name: "Pay Rs 11" })).toBeNull();
@@ -126,4 +134,19 @@ it("reconciles a lost print response instead of printing twice", async () => {
     render(<StrictMode><Harness /></StrictMode>);
     await screen.findByText("Queued safely");
     expect(service.startPrint).toHaveBeenCalledOnce();
+});
+
+it("opens the refund dialog on provider confirmation and keeps the timeline collapsed", async () => {
+    render(<MemoryRouter><PrintingStatusPage /></MemoryRouter>);
+    const notify = service.createPrintStatusStream.mock.lastCall![1];
+    const status = { sessionId: "session-test", status: "print-failed", updatedAt: new Date().toISOString(), refundAmount: 5 };
+    act(() => notify({ ...status, refundStatus: "requested" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    act(() => notify({ ...status, refundStatus: "pending", refundId: "rfnd-1" }));
+    expect(await screen.findByRole("dialog")).toBeTruthy();
+    expect(screen.getByText(/refund was initiated successfully.*5.00/i, { selector: "p[id]" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Got it" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.querySelector("details")?.open).toBe(false);
+    expect(screen.queryByRole("button", { name: "Start New Job" })).toBeNull();
 });

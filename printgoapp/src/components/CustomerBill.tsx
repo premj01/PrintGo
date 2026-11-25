@@ -1,7 +1,7 @@
-import { useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Dialog } from "radix-ui";
 import { isAxiosError } from "axios";
-import { CheckCircle2, Loader2, Mail, X } from "lucide-react";
+import { Loader2, Mail, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { STORAGE_KEYS } from "@/config/constants";
 import { kioskPrintService } from "@/services";
@@ -23,6 +23,15 @@ export default function CustomerBill({ initialOpen = false, paymentId }: { initi
     const [sending, setSending] = useState(false);
     const [error, setError] = useState("");
     const [sentTo, setSentTo] = useState("");
+    const [alreadySent, setAlreadySent] = useState(false);
+    useEffect(() => {
+        if (!open || sentTo) return;
+        let active = true;
+        kioskPrintService.getBillRecipient().then(address => {
+            if (active && address) { setSentTo(address); setAlreadySent(true); }
+        }).catch(() => { /* Sending also checks the saved recipient. */ });
+        return () => { active = false; };
+    }, [open, sentTo]);
     const inFlight = useRef(false);
 
     function changeEmail(value: string) {
@@ -48,7 +57,8 @@ export default function CustomerBill({ initialOpen = false, paymentId }: { initi
         try {
             const result = await kioskPrintService.sendCustomerBill({ email: recipient, sessionId, ...(paymentId && { paymentId }) });
             if (!result.success) throw new Error(result.message);
-            setSentTo(recipient);
+            setSentTo(result.sentTo || recipient);
+            setAlreadySent(Boolean(result.alreadySent));
         } catch (err) {
             setError(isAxiosError(err) ? err.response?.data?.message || "Could not send your bill. Please try again." : "Could not send your bill. Please try again.");
         } finally {
@@ -58,7 +68,7 @@ export default function CustomerBill({ initialOpen = false, paymentId }: { initi
     }
 
     return (
-        <Dialog.Root open={open} onOpenChange={setOpen}>
+        <Dialog.Root open={open} onOpenChange={value => { if (value && sentTo) setAlreadySent(true); setOpen(value); }}>
             <Dialog.Trigger asChild>
                 <Button className="gap-2"><Mail className="h-4 w-4" />Send me bill</Button>
             </Dialog.Trigger>
@@ -68,9 +78,9 @@ export default function CustomerBill({ initialOpen = false, paymentId }: { initi
                     <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-xl bg-success/15 text-foreground"><Mail className="h-6 w-6" /></div>
                     <Dialog.Title className="pr-8 text-xl font-semibold">Send me bill</Dialog.Title>
                     <Dialog.Description className="mt-2 text-sm text-muted-foreground">
-                        Enter your email for your PrintGo receipt. Printing continues while you fill this in.
+                        {sentTo ? `${alreadySent ? "Bill already sent" : "Bill sent"} to ${sentTo}.` : "Enter your email to receive a copy of your payment receipt."}
                     </Dialog.Description>
-                    <form onSubmit={sendBill} className="mt-5 space-y-4">
+                    {!sentTo && <form onSubmit={sendBill} className="mt-5 space-y-4">
                         <div className="space-y-2">
                             <label htmlFor="bill-email" className="text-sm font-medium">Email address</label>
                             <input id="bill-email" name="email" type="email" inputMode="email" autoComplete="email" required maxLength={254}
@@ -79,12 +89,11 @@ export default function CustomerBill({ initialOpen = false, paymentId }: { initi
                             <p className="text-xs text-muted-foreground">Saved on this device for next time. You can change it whenever you like.</p>
                         </div>
                         {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-                        {sentTo && <p role="status" className="flex items-start gap-2 rounded-lg bg-success/10 p-3 text-sm"><CheckCircle2 className="h-5 w-5 shrink-0" />Bill sent to {sentTo}. Check your inbox or spam folder.</p>}
-                        <Button type="submit" className="w-full gap-2" disabled={sending || !email.trim() || sentTo === email.trim()}>
+                        <Button type="submit" className="w-full gap-2" disabled={sending || !email.trim()}>
                             {sending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Mail className="h-4 w-4" />}
-                            {sending ? "Sending bill..." : sentTo === email.trim() ? "Bill sent" : "Send bill"}
+                            {sending ? "Sending bill..." : "Send bill"}
                         </Button>
-                    </form>
+                    </form>}
                     <Dialog.Close asChild><button type="button" aria-label="Close bill popup" className="absolute right-4 top-4 rounded-md p-2 text-muted-foreground hover:bg-muted focus:outline-none focus:ring-2 focus:ring-ring"><X className="h-5 w-5" /></button></Dialog.Close>
                 </Dialog.Content>
             </Dialog.Portal>

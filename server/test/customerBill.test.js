@@ -3,6 +3,15 @@ import assert from "node:assert/strict";
 import { createBillingSnapshot, renderCustomerBill } from "../src/services/customerBill.js";
 
 let row, queries, sends, providerError;
+const deliveries = new Map();
+mock.module("../src/models/billDelivery.model.js", { defaultExport: {
+    async findById(id) { return deliveries.get(id); },
+    async findOneAndUpdate({ _id }, update) {
+        if (!deliveries.has(_id)) deliveries.set(_id, structuredClone(update.$setOnInsert));
+        return structuredClone(deliveries.get(_id));
+    },
+    async updateOne({ _id }, update) { Object.assign(deliveries.get(_id), update.$set); },
+} });
 mock.module("../src/config/prisma.js", { defaultExport: { noAuthUser: {
     async findFirst(query) { queries.push(query); return structuredClone(row); },
 } } });
@@ -16,10 +25,11 @@ mock.module("resend", { namedExports: { Resend: class {
     } };
 } } });
 const { default: billingRoutes } = await import("../src/modules/billing/billing.routes.js");
-const { sendCustomerBillEmail } = await import("../src/services/customerBillEmail.service.js");
+
 beforeEach(() => {
     process.env.RESEND_API_KEY = "test-key-never-sent";
     process.env.RESEND_FROM_EMAIL = "PrintGo <bills@example.com>";
+    deliveries.clear();
     queries = []; sends = []; providerError = false;
     row = {
         id: "receipt-123", userSessionNumber: "session-test", kioskId: "KIOSK002",
@@ -118,19 +128,26 @@ test("provider failure and missing configuration return actionable failures", as
     assert.equal((await post({ sessionId: "config", email: "a@example.com" })).status, 503);
 });
 
-test("duplicate requests reuse the provider idempotency key, but a new recipient has its own key", async () => {
-    await sendCustomerBillEmail(row, "a@example.com");
-    row.printStatus = "printing";
-    await sendCustomerBillEmail(row, "a@example.com");
-    await sendCustomerBillEmail(row, "b@example.com");
-    assert.equal(sends[0].options.idempotencyKey, sends[1].options.idempotencyKey);
-    assert.notEqual(sends[0].options.idempotencyKey, sends[2].options.idempotencyKey);
+test("changing the recipient or payment does not send another bill for a session", async () => {
+    const sessionId = "repeat-session";
+    await post({ sessionId, email: "first@example.com" });
+    for (let i = 0; i < 7; i++) {
+        const result = await post({ sessionId, email: "second@example.com", paymentId: "different" });
+        assert.equal(result.body.alreadySent, true);
+        assert.equal(result.body.sentTo, "first@example.com");
+    }
+    assert.equal(sends.length, 1);
 });
 
-test("limits email requests per session", async () => {
-    for (let i = 0; i < 5; i++) assert.equal((await post({ sessionId: "limited", email: "a@example.com" })).status, 200);
+test("concurrent recipients share the original payload and provider key", async () => {
+    await Promise.all(["first@example.com", "second@example.com"].map(email => post({ sessionId: "parallel", email })));
+    assert.deepEqual(sends[0], sends[1]);
+});
+
+test("limits failed email requests per session", async () => {
+    providerError = true;
+    for (let i = 0; i < 5; i++) assert.equal((await post({ sessionId: "limited", email: "a@example.com" })).status, 502);
     const result = await post({ sessionId: "limited", email: "a@example.com" });
     assert.equal(result.status, 429);
     assert.ok(Number(result.retryAfter) > 0);
-    assert.equal(sends.length, 5);
 });

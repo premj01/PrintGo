@@ -100,8 +100,13 @@ export const kioskPrintService = {
         return response.data;
     },
 
-    async sendCustomerBill(payload: { email: string; sessionId: string; paymentId?: string }): Promise<{ success: boolean; message: string }> {
-        const response = await api.post<{ success: boolean; message: string }>("/bill-e-customer", payload);
+    async getBillRecipient(): Promise<string | null> {
+        const response = await api.get<{ sentTo: string | null }>("/bill-e-customer");
+        return response.data.sentTo;
+    },
+
+    async sendCustomerBill(payload: { email: string; sessionId: string; paymentId?: string }): Promise<{ success: boolean; message: string; sentTo?: string; alreadySent?: boolean }> {
+        const response = await api.post<{ success: boolean; message: string; sentTo?: string; alreadySent?: boolean }>("/bill-e-customer", payload);
         return response.data;
     },
 
@@ -126,7 +131,7 @@ export const kioskPrintService = {
                 if (controller.signal.aborted) return;
                 const status = response.data;
                 onMessage(status);
-                if (["success", "print-completed"].includes(status.status) || status.refundStatus ||
+                if (["success", "print-completed"].includes(status.status) || (status.refundStatus && status.refundStatus !== "requested") ||
                     status.status === "needs-review") return;
             } catch {
                 if (controller.signal.aborted) return;

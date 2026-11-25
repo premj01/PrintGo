@@ -1,14 +1,12 @@
-import { useEffect, useMemo, useState, useCallback, useRef } from "react";
+import { useEffect, useMemo, useState, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { STORAGE_KEYS } from "@/config/constants";
 import { ENV } from "@/config";
 import { kioskPrintService } from "@/services";
-import CustomerBill from "@/components/CustomerBill";
-import { useAutomaticPrint } from "@/hooks/useAutomaticPrint";
 import type { MergedPdfMeta, RazorpayCheckoutOptions, RazorpayPaymentResponse, RazorpayInstance } from "@/types";
-import { Loader2, CheckCircle2, AlertCircle, Download, Printer, CreditCard, ShieldCheck } from "lucide-react";
+import { Loader2, CheckCircle2, AlertCircle, Download, CreditCard, ShieldCheck } from "lucide-react";
 
 import { get as idbGet } from "idb-keyval";
 
@@ -48,12 +46,6 @@ export default function PaymentPage() {
     const [error, setError] = useState("");
     const [downloadPhase, setDownloadPhase] = useState<DownloadPhase>("idle");
 
-    // Payment verification starts printing and opens the receipt dialog independently.
-    const [isPaid, setIsPaid] = useState(false);
-    const [paymentId, setPaymentId] = useState<string | null>(null);
-    const [alreadyStarted, setAlreadyStarted] = useState(false);
-    const [openBillAfterPayment, setOpenBillAfterPayment] = useState(false);
-
     const [mergedPdfBlob, setMergedPdfBlob] = useState<Blob | null>(null);
     const [isLoaded, setIsLoaded] = useState(false);
 
@@ -78,38 +70,6 @@ export default function PaymentPage() {
         }
     }, []);
 
-    const automaticPrint = useAutomaticPrint(isPaid, preparedFileKey, meta, alreadyStarted);
-
-    // ── Poll download status from backend ──
-    const pollDownloadStatus = useCallback(async () => {
-        try {
-            const status = await kioskPrintService.checkDownloadStatus();
-            console.log("[PaymentPage] download-status:", status);
-
-            if (status.kioskDownloadStatus === "downloaded") {
-                setDownloadPhase("downloaded");
-                return true; // stop polling
-            } else if (status.kioskDownloadStatus === "failed") {
-                setDownloadPhase("failed");
-                return true;
-            } else if (
-                status.kioskDownloadStatus === "requested" ||
-                status.kioskDownloadStatus === "downloading"
-            ) {
-                setDownloadPhase("kiosk-downloading");
-                return false; // keep polling
-            } else if (status.s3UploadStatus === "uploaded") {
-                setDownloadPhase("uploaded");
-                return false; // keep polling
-            } else {
-                setDownloadPhase("idle");
-                return false; // keep polling
-            }
-        } catch {
-            return false;
-        }
-    }, []);
-
     // ── Upload PDF in background ──
     useEffect(() => {
         if (uploadStartedRun.current || !mergedPdfBlob || !meta) return;
@@ -125,9 +85,10 @@ export default function PaymentPage() {
                             setPreparedFileKey(existingFileKey);
                             setDownloadPhase(statusCheck.isDownloaded ? "downloaded" : "uploaded");
                             if (["success", "refunded", "partially_refunded"].includes(statusCheck.paymentStatus || "")) {
-                                setAlreadyStarted(statusCheck.isPrintStarted || statusCheck.isPrinted || statusCheck.paymentStatus !== "success");
-                                setPaymentId(statusCheck.paymentId || null);
-                                setIsPaid(true);
+                                navigate("/printing", { replace: true, state: {
+                                    paymentId: statusCheck.paymentId, fileKey: existingFileKey, meta,
+                                    alreadyStarted: statusCheck.isPrintStarted || statusCheck.isPrinted || statusCheck.paymentStatus !== "success",
+                                } });
                             }
                             return;
                         }
@@ -165,22 +126,7 @@ export default function PaymentPage() {
         };
 
         void prepareInBackground();
-    }, [mergedPdfBlob, meta]);
-
-    useEffect(() => {
-        if (!isPaid || !preparedFileKey) return;
-        let closed = false;
-        let attempts = 0;
-        let timer: ReturnType<typeof setTimeout>;
-        const check = async () => {
-            attempts++;
-            if (await pollDownloadStatus() || closed) return;
-            if (attempts < 5) timer = setTimeout(check, 3000);
-            else setError("Download is still unconfirmed. Open print status to check the job and any refund.");
-        };
-        void check();
-        return () => { closed = true; clearTimeout(timer); };
-    }, [isPaid, preparedFileKey, pollDownloadStatus]);
+    }, [mergedPdfBlob, meta, navigate]);
 
     // ── Conditional Returns ──
     if (!isLoaded) {
@@ -243,11 +189,9 @@ export default function PaymentPage() {
                         });
 
                         if (verifyResult.success) {
-                            setOpenBillAfterPayment(true);
-                            setIsPaid(true);
-                            setPaymentId(verifyResult.paymentId);
-                            setError("");
-                            console.log("[PaymentPage] Payment verified:", verifyResult.paymentId);
+                            navigate("/printing", { replace: true, state: {
+                                paymentId: verifyResult.paymentId, fileKey: preparedFileKey, meta,
+                            } });
                         } else {
                             setError("Payment verification failed. Please contact support.");
                         }
@@ -289,11 +233,9 @@ export default function PaymentPage() {
         <div className="min-h-[calc(100vh-10rem)] bg-gradient-to-br from-surface via-background to-accent/20 p-6">
             <Card className="mx-auto w-full max-w-3xl shadow-xl">
                 <CardHeader>
-                    <CardTitle>{isPaid ? "Payment Successful!" : "Complete Payment"}</CardTitle>
+                    <CardTitle>Complete Payment</CardTitle>
                     <CardDescription>
-                        {isPaid
-                            ? "Your payment is confirmed. Printing starts automatically, and you can email yourself the bill."
-                            : "Billing: Rs 1 per B/W page and Rs 4 per Color page"}
+                        Billing: Rs 1 per B/W page and Rs 4 per Color page
                     </CardDescription>
                 </CardHeader>
                 <CardContent className="space-y-4">
@@ -307,16 +249,14 @@ export default function PaymentPage() {
                         <p className="text-lg font-semibold">{meta.colorPageCount} x Rs 4 = Rs {colorAmount}</p>
                     </div>
 
-                    <div className={`rounded-xl border p-4 ${isPaid ? "border-success/40 bg-success/10" : "border-success/30 bg-success/10"}`}>
+                    <div className="rounded-xl border border-success/30 bg-success/10 p-4">
                         <p className="text-sm text-muted-foreground">Total</p>
                         <div className="flex items-center gap-3">
                             <p className="text-2xl font-bold text-success">Rs {totalAmount}</p>
-                            {isPaid && <CheckCircle2 className="h-6 w-6 text-success" />}
                         </div>
                     </div>
 
                     {/* ── Payment Security Badge ── */}
-                    {!isPaid && (
                         <div className="flex items-center gap-2 rounded-xl border border-accent/20 bg-accent/5 p-3">
                             <ShieldCheck className="h-5 w-5 text-accent shrink-0" />
                             <div>
@@ -326,19 +266,6 @@ export default function PaymentPage() {
                                 </p>
                             </div>
                         </div>
-                    )}
-
-                    {/* ── Payment ID display ── */}
-                    {isPaid && paymentId && (
-                        <div className="flex items-center gap-2 rounded-xl border border-success/30 bg-success/5 p-3">
-                            <CreditCard className="h-5 w-5 text-success shrink-0" />
-                            <div>
-                                <p className="text-sm font-medium text-foreground">Payment ID</p>
-                                <p className="text-xs text-muted-foreground font-mono">{paymentId}</p>
-                            </div>
-                        </div>
-                    )}
-
                     {/* ── Kiosk Download Status ── */}
                     <div
                         className={`flex items-center gap-3 rounded-xl border p-4 transition-all duration-500 ${
@@ -371,22 +298,11 @@ export default function PaymentPage() {
                         <div className="rounded-lg bg-destructive/10 p-3 text-sm text-destructive">{error}</div>
                     )}
 
-                    {isPaid && (
-                        <div role="status" className="rounded-xl border border-border bg-card p-4 text-sm">
-                            {automaticPrint.loading ? <p className="flex items-center gap-2"><Loader2 className="h-4 w-4 animate-spin" />Starting your print job automatically...</p>
-                                : automaticPrint.requested ? <p>Your print job has been submitted. View print status to follow its progress.</p>
-                                    : automaticPrint.error ? <p>Printing could not start automatically.</p>
-                                    : <p>Preparing to start your print job...</p>}
-                            {automaticPrint.error && <div role="alert" className="mt-2 space-y-2"><p className="text-destructive">{automaticPrint.error}</p><Button variant="outline" onClick={() => void automaticPrint.retry()} disabled={automaticPrint.loading}>Retry printing</Button></div>}
-                        </div>
-                    )}
-
                     <div className="flex flex-wrap gap-3">
-                        {!isPaid && <Button variant="outline" onClick={() => navigate("/preview")} disabled={paymentLoading}>
+                        <Button variant="outline" onClick={() => navigate("/preview")} disabled={paymentLoading}>
                             Back To Preview
-                        </Button>}
+                        </Button>
 
-                        {!isPaid ? (
                             <Button
                                 onClick={handlePay}
                                 disabled={paymentLoading || preparing || !preparedFileKey}
@@ -409,12 +325,7 @@ export default function PaymentPage() {
                                     </>
                                 )}
                             </Button>
-                        ) : (
-                            <>
-                                <CustomerBill initialOpen={openBillAfterPayment} paymentId={paymentId} />
-                                <Button variant="outline" className="gap-2" disabled={automaticPrint.loading} onClick={() => navigate("/printing", { state: { paymentId } })}><Printer className="h-4 w-4" />View print status</Button>
-                            </>
-                        )}
+
                     </div>
                 </CardContent>
             </Card>
