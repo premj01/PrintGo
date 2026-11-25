@@ -1,3 +1,4 @@
+import { endPrintSession } from "../../services/printRefunds.js";
 import { kioskSockets, userSessionIdWithKioskId, userTimeouts } from "../../state/runtimeStore.js";
 import { verifyToken } from "../../util/jwt.util.js";
 import { sendToKioskViaSocket } from "../../ws/handlers/kiosk.handler.js";
@@ -31,6 +32,7 @@ const pingPong = async (req, res) => {
         }
 
         userTimeouts[sessionNumber] = setTimeout(() => {
+            if (userSessionIdWithKioskId[sessionNumber] !== kioskId) { delete userTimeouts[sessionNumber]; return; }
             console.log(`⚠️ User ${sessionNumber} warning triggered.`);
 
             const currentSocket = kioskSockets[kioskId]?.kiosk;
@@ -44,6 +46,7 @@ const pingPong = async (req, res) => {
             }
 
             userTimeouts[sessionNumber] = setTimeout(() => {
+                if (userSessionIdWithKioskId[sessionNumber] !== kioskId) { delete userTimeouts[sessionNumber]; return; }
                 console.log(`🚫 User ${sessionNumber} definitively timed out and deleted.`);
 
                 const finalSocket = kioskSockets[kioskId]?.kiosk;
@@ -55,6 +58,7 @@ const pingPong = async (req, res) => {
                 }
 
                 delete userSessionIdWithKioskId[sessionNumber];
+                endPrintSession(sessionNumber, kioskId).catch(error => console.error("Expired session refund check failed", error));
                 delete userTimeouts[sessionNumber];
 
             }, warning_grace_period);

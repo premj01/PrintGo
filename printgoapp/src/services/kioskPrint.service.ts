@@ -96,7 +96,7 @@ export const kioskPrintService = {
     },
 
     async checkDownloadStatus(): Promise<DownloadStatusResponse> {
-        const response = await api.get<DownloadStatusResponse>("/userdocs/download-status");
+        const response = await api.get<DownloadStatusResponse>("/userdocs/download-status", { timeout: 10000 });
         return response.data;
     },
 
@@ -108,39 +108,37 @@ export const kioskPrintService = {
     createPrintStatusStream(
         token: string,
         onMessage: (payload: PrintStatusPayload) => void,
-        onError?: (error: Error) => void
+        onError?: (error: Error) => void,
+        paymentId?: string
     ): { close: () => void } {
-        let isClosed = false;
-
+        const controller = new AbortController();
+        let timer: ReturnType<typeof setTimeout>;
+        let attempts = 0;
         const pollStatus = async () => {
-            if (isClosed) return;
-
+            attempts++;
+            const config = { signal: controller.signal, timeout: 10000 };
             try {
-                const response = await api.get<PrintStatusPayload>(
-                    `/userdocs/print-status?token=${encodeURIComponent(token)}`
-                );
-                if (!isClosed) {
-                    onMessage(response.data);
-                }
-            } catch (error) {
-                if (!isClosed && onError) {
-                    onError(error instanceof Error ? error : new Error("Failed to fetch status"));
-                }
+                const response = attempts === 15
+                    ? await api.post<PrintStatusPayload>("/payment/refund", { paymentId }, config)
+                    : await api.get<PrintStatusPayload>("/userdocs/print-status", {
+                        ...config, params: { token, paymentId, ...(attempts > 5 && { saved: "1" }) },
+                    });
+                if (controller.signal.aborted) return;
+                const status = response.data;
+                onMessage(status);
+                if (["success", "print-completed"].includes(status.status) || status.refundStatus ||
+                    status.status === "needs-review") return;
+            } catch {
+                if (controller.signal.aborted) return;
+                onError?.(new Error(attempts === 15
+                    ? "Could not confirm the final print or refund status. Reopen this page to check again."
+                    : "Could not fetch print status. Checking again in 5 seconds."));
+                if (attempts === 15) return;
             }
+            if (attempts < 15) timer = setTimeout(pollStatus, 5000);
+            else if (!controller.signal.aborted) onError?.(new Error("Automatic checks have ended. Reopen this page for the latest print and refund status."));
         };
-
-        // Poll immediately
         void pollStatus();
-
-        // Poll every 5 seconds
-        const intervalId = setInterval(() => void pollStatus(), 5000);
-
-        return {
-            close: () => {
-                isClosed = true;
-                if (intervalId) clearInterval(intervalId);
-            },
-        };
+        return { close: () => { controller.abort(); clearTimeout(timer); } };
     },
 };
-

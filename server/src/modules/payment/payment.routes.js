@@ -1,9 +1,13 @@
+import crypto from "node:crypto";
+import { applyRefundResult, reconcilePrint } from "../../services/printRefunds.js";
+import { sectionStatus } from "../../services/sectionResults.js";
 /**
  * Payment Routes (Razorpay)
  * ─────────────────────────
  * POST /create-order   → Create a Razorpay order for the print job
  * POST /verify-payment → Verify payment signature & mark as paid
- * POST /refund         → Manually trigger a refund (admin or system use)
+ * POST /refund         → Reconcile the authenticated session against saved print results
+ * POST /webhook        → Receive signed payment and refund updates
  */
 
 import { buildSections } from "../../services/printSections.js";
@@ -13,10 +17,9 @@ import { requireUserAuth } from "../../middleware/userAuth.middleware.js";
 import {
     createOrder,
     verifyPaymentSignature,
-    initiateRefund,
 } from "../../services/razorpay.service.js";
 import {
-    pendingS3PrintJobs, s3UploadRecords,
+    pendingS3PrintJobs, s3UploadRecords, userSessionIdWithKioskId,
 } from "../../state/runtimeStore.js";
 import prisma from "../../config/prisma.js";
 
@@ -64,12 +67,19 @@ router.post("/create-order", requireUserAuth, async (req, res) => {
             orderBy: { createdAt: "desc" },
         });
         if (!upload) return res.status(409).json({ success: false, message: "No prepared upload for payment." });
+        if (upload.paymentStatus === "order_created" && upload.razorpayOrderId) {
+            if (Math.round(upload.paymentAmount * 100) !== amountInPaise) {
+                return res.status(409).json({ success: false, message: "Existing order has a different amount." });
+            }
+            return res.json({ success: true, orderId: upload.razorpayOrderId, amount: amountInPaise,
+                currency: "INR", keyId: process.env.RAZORPAY_KEY_ID });
+        }
         const order = await createOrder(amountInPaise, shortReceipt, {
             sessionId,
         });
 
-        await prisma.noAuthUser.updateMany({
-            where: { id: upload.id },
+        const saved = await prisma.noAuthUser.updateMany({
+            where: { id: upload.id, paymentStatus: upload.paymentStatus, razorpayOrderId: upload.razorpayOrderId },
             data: {
                 razorpayOrderId: order.id,
                 paymentAmount: amount,
@@ -80,6 +90,8 @@ router.post("/create-order", requireUserAuth, async (req, res) => {
                 }),
             },
         });
+
+        if (!saved.count) return res.status(409).json({ success: false, message: "Payment order changed. Please retry." });
 
         return res.json({
             success: true,
@@ -122,15 +134,6 @@ router.post("/verify-payment", requireUserAuth, async (req, res) => {
         );
 
         if (!isValid) {
-            // Update DB with failed payment (non-blocking)
-            prisma.noAuthUser.updateMany({
-                where: { userSessionNumber: sessionId, razorpayOrderId: razorpay_order_id, paymentStatus: "order_created" },
-                data: {
-                    paymentStatus: "failed",
-                    razorpayPaymentId: razorpay_payment_id,
-                },
-            }).catch((dbErr) => console.error(`   ❌ [Prisma] Payment fail update error: ${dbErr?.message || dbErr}`));
-
             return res.status(400).json({
                 success: false,
                 message: "Payment verification failed. Invalid signature.",
@@ -150,6 +153,7 @@ router.post("/verify-payment", requireUserAuth, async (req, res) => {
         });
         if (!verified.count) return res.status(409).json({ success: false, message: "Payment order does not match this session." });
 
+        await settleClosedOrder(razorpay_order_id);
         return res.json({
             success: true,
             message: "Payment verified successfully",
@@ -161,62 +165,44 @@ router.post("/verify-payment", requireUserAuth, async (req, res) => {
     }
 });
 
-// ═══════════════════════════════════════════════════════════════════════════════
-// POST /refund — Initiate a refund (used by auto-refund on print failure)
-// ═══════════════════════════════════════════════════════════════════════════════
-router.post("/refund", async (req, res) => {
-    try {
-        const { sessionId, paymentId, amount } = req.body;
-
-        console.log(`\n💸 [payment/refund] Request received`);
-        console.log(`   ├─ sessionId : ${sessionId}`);
-        console.log(`   ├─ paymentId : ${paymentId}`);
-        console.log(`   └─ amount    : ${amount || "full refund"}`);
-
-        if (!paymentId) {
-            return res.status(400).json({ success: false, message: "paymentId is required" });
-        }
-
-        const payment = await prisma.noAuthUser.findFirst({ where: { razorpayPaymentId: paymentId } });
-        if (payment?.fileConfig?.sections) {
-            return res.status(409).json({ success: false, message: "Section refunds are settled from the recorded printer outcomes." });
-        }
-        const amountInPaise = amount ? Math.round(amount * 100) : null;
-
-        const refund = await initiateRefund(paymentId, amountInPaise, {
-            sessionId: sessionId || "unknown",
-            reason: "Print job failed — automatic refund",
-        });
-
-        // Update DB with refund status
-        if (sessionId) {
-            try {
-                await prisma.noAuthUser.updateMany({
-                    where: { userSessionNumber: sessionId },
-                    data: {
-                        paymentStatus: "refunded",
-                        refundId: refund.id,
-                        refundAmount: refund.amount / 100,
-                        refundStatus: refund.status,
-                        refundTimestamp: new Date(),
-                    },
-                });
-                console.log(`   ✅ [Prisma] Refund recorded for session: ${sessionId}`);
-            } catch (dbErr) {
-                console.error(`   ❌ [Prisma] Refund DB update error: ${dbErr.message}`);
-            }
-        }
-
-        return res.json({
-            success: true,
-            refundId: refund.id,
-            amount: refund.amount,
-            status: refund.status,
-        });
-    } catch (err) {
-        console.error("❌ [payment/refund] Error:", err?.message || err?.description || String(err));
-        return res.status(500).json({ success: false, message: `Refund failed: ${err?.message || err?.description || "Unknown error"}` });
+async function settleClosedOrder(orderId) {
+    const record = await prisma.noAuthUser.findFirst({ where: { razorpayOrderId: orderId } });
+    if (record && !userSessionIdWithKioskId[record.userSessionNumber]) {
+        await reconcilePrint(record.id, "session-ended");
     }
+}
+
+router.post("/refund", requireUserAuth, async (req, res) => {
+    const record = await prisma.noAuthUser.findFirst({ where: { userSessionNumber: req.userSessionNumber,
+        ...(req.body?.paymentId && { razorpayPaymentId: req.body.paymentId }) }, orderBy: { createdAt: "desc" } });
+    if (!record) return res.status(404).json({ message: "Print job not found" });
+    const latest = await reconcilePrint(record.id, userSessionIdWithKioskId[req.userSessionNumber] ? "poll-limit" : "session-ended");
+    return res.json({ sessionId: req.userSessionNumber, ...sectionStatus(latest) });
+});
+
+router.post("/webhook", async (req, res) => {
+    const secret = process.env.RAZORPAY_WEBHOOK_SECRET;
+    if (!secret) return res.sendStatus(503);
+    const signature = req.get("x-razorpay-signature") || "";
+    if (!Buffer.isBuffer(req.body) || !/^[a-f0-9]{64}$/i.test(signature)) return res.sendStatus(400);
+    const expected = crypto.createHmac("sha256", secret).update(req.body).digest();
+    if (!crypto.timingSafeEqual(expected, Buffer.from(signature, "hex"))) return res.sendStatus(401);
+    const { event, payload } = JSON.parse(req.body.toString("utf8"));
+    if (["refund.created", "refund.processed", "refund.failed"].includes(event)) {
+        await applyRefundResult(payload.refund.entity);
+    } else if (event === "payment.captured") {
+        const payment = payload.payment.entity;
+        if (payment.order_id && payment.id && payment.currency === "INR" && payment.status === "captured") {
+            await prisma.noAuthUser.updateMany({
+                where: { razorpayOrderId: payment.order_id, paymentAmount: payment.amount / 100,
+                    paymentStatus: { in: ["order_created", "failed"] } },
+                data: { paymentStatus: "success", razorpayPaymentId: payment.id,
+                    transactionId: payment.id, paymentTimestamp: new Date() },
+            });
+            await settleClosedOrder(payment.order_id);
+        }
+    }
+    return res.sendStatus(200);
 });
 
 export default router;

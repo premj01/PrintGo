@@ -1,3 +1,4 @@
+import { endPrintSession } from "../services/printRefunds.js";
 import { v4 as uuidv4 } from "uuid";
 import { handleKioskConnection } from "./handlers/kiosk.handler.js";
 import { handleAgentConnection } from "./handlers/agent.handler.js";
@@ -116,16 +117,18 @@ export async function handleWebSocketConnection(ws, req) {
             delete userSessionIdWithKioskId[previousKey];
         }
 
+        const previousSession = kioskSockets[kioskid].userSessionUUID;
         const uid = `${uuidv4()}-${Date.now()}`;
         kioskSockets[kioskid].kiosk = ws;
         kioskSockets[kioskid].userSessionUUID = uid;
         userSessionIdWithKioskId[uid] = kioskid;
 
         handleKioskConnection(ws, kioskid, kioskSockets);
+        if (previousSession) endPrintSession(previousSession, kioskid).catch(error => console.error("Previous session refund check failed", error));
 
         ws.on("close", () => {
             console.log(`⚠️ Kiosk disconnected: ${kioskid}`);
-            if (kioskSockets[kioskid]) {
+            if (kioskSockets[kioskid]?.kiosk === ws) {
                 kioskSockets[kioskid].kiosk = null;
                 delete userSessionIdWithKioskId[kioskSockets[kioskid].userSessionUUID];
 
@@ -147,11 +150,13 @@ export async function handleWebSocketConnection(ws, req) {
         handleAgentConnection(ws, kioskid, kioskSockets);
 
         ws.on("close", () => {
+            if (kioskSockets[kioskid]?.agent !== ws) return;
             console.log(`⚠️ Agent disconnected for kiosk: ${kioskid}`);
             const previousKey = Object.keys(userSessionIdWithKioskId).find(
                 (key) => userSessionIdWithKioskId[key] === kioskid
             );
             delete userSessionIdWithKioskId[previousKey];
+            if (kioskSockets[kioskid].userSessionUUID) endPrintSession(kioskSockets[kioskid].userSessionUUID, kioskid).catch(error => console.error("Session refund check failed", error));
             delete kioskSockets[kioskid];
         });
         return;

@@ -84,6 +84,7 @@ export interface MergedPdfMeta {
 }
 
 export interface PrintStatusPayload {
+    kioskDownloadStatus?: string;
     sessionId: string;
     status: string;
     kioskId?: string | null;

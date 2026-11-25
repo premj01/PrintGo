@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { STORAGE_KEYS } from "@/config/constants";
@@ -9,6 +9,7 @@ import type { PrintStatusPayload } from "@/types";
 
 function formatStatus(status?: string): string {
     const statusMap: Record<string, string> = {
+        pending: "Waiting for the print job to start",
         waiting: "Waiting for print flow to start",
         "upload-url-issued": "Upload URL generated",
         "uploaded-to-s3": "PDF uploaded to secure storage",
@@ -35,6 +36,7 @@ function formatStatus(status?: string): string {
 }
 
 export default function PrintingStatusPage() {
+    const paymentId = useLocation().state?.paymentId;
     const navigate = useNavigate();
     const [events, setEvents] = useState<PrintStatusPayload[]>([]);
     const [streamError, setStreamError] = useState("");
@@ -49,17 +51,19 @@ export default function PrintingStatusPage() {
         const stream = kioskPrintService.createPrintStatusStream(
             token,
             (payload) => {
+                setStreamError("");
                 setEvents((prev) => [payload, ...prev].slice(0, 20));
             },
-            () => {
-                setStreamError("Failed to fetch status. Retrying in 5 seconds...");
-            }
+            (error) => {
+                setStreamError(error.message);
+            },
+            paymentId
         );
 
         return () => {
             stream.close();
         };
-    }, [navigate]);
+    }, [navigate, paymentId]);
 
     const latest = events[0];
 
@@ -81,9 +85,11 @@ export default function PrintingStatusPage() {
                         )}
                     </div>
 
+                    {latest?.status === "pending" && latest.kioskDownloadStatus && <p>Kiosk download: {latest.kioskDownloadStatus}</p>}
                     {latest?.sections?.map(part => (
                         <p key={part.mode}>{part.mode === "bw" ? "Black and white" : "Color"} · Pages {part.pageRanges} · {part.status}</p>
                     ))}
+                    {latest?.refundStatus === "failed" && <p>Razorpay could not process your refund. Contact the kiosk operator with your payment reference.</p>}
                     {latest?.refundStatus === "needs-review" && <p>Your refund needs review by the kiosk operator.</p>}
                     {/* ── Refund Info Banner ── */}
                     {latest?.refundStatus && ["processed", "pending", "requested", "refunded"].includes(latest.refundStatus) && (

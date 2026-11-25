@@ -14,7 +14,8 @@ import {
 import Kiosk from "../../models/kiosk.model.js";
 import send_file_to_kiosk from "./send_to_kiosk.js";
 import prisma from "../../config/prisma.js";
-import { initiateRefund } from "../../services/razorpay.service.js";
+import { endPrintSession, reconcilePrint } from "../../services/printRefunds.js";
+import { dispatchPaidPrint } from "../services/printer.service.js";
 
 async function usesSectionPrinting(kioskId, sessionId) {
     if (!sessionId) return false;
@@ -22,6 +23,17 @@ async function usesSectionPrinting(kioskId, sessionId) {
         where: { kioskId, userSessionNumber: sessionId }, orderBy: { createdAt: "desc" }, select: { fileConfig: true },
     });
     return Boolean(record?.fileConfig?.sections);
+}
+
+async function recordLegacyResult(kioskId, sessionId, success) {
+    const record = await prisma.noAuthUser.findFirst({ where: { kioskId, userSessionNumber: sessionId,
+        isPrintStarted: true }, orderBy: { createdAt: "desc" } });
+    if (!record || record.fileConfig?.sections) return;
+    const changed = await prisma.noAuthUser.updateMany({
+        where: { id: record.id, isPrinted: false, refundStatus: null, printStatus: { in: ["printing", "pending"] } },
+        data: { isPrinted: success, printStatus: success ? "success" : "failed", printedAt: success ? new Date() : null },
+    });
+    if (!success && changed.count) await reconcilePrint(record.id, "printer-result");
 }
 
 function normalizePrinter(printer) {
@@ -79,6 +91,7 @@ export function handleKioskConnection(ws, kioskId, kioskSockets) {
 
     ws.on("message", async (message) => {
         try {
+            if (kioskSockets[kioskId]?.kiosk !== ws) return;
             const msg = JSON.parse(message.toString());
             const sessionForKiosk = Object.keys(userSessionIdWithKioskId).find(
                 (key) => userSessionIdWithKioskId[key] === kioskId
@@ -104,23 +117,12 @@ export function handleKioskConnection(ws, kioskId, kioskSockets) {
                 case "reset-user-session-id-kiosk": {
 
                     console.log("reset-user-id-uuid", msg.msg);
-                    const oldId = msg.oldId;
+                    const oldId = kioskSockets[kioskId].userSessionUUID;
+                    if (msg.oldId && msg.oldId !== oldId) break;
                     const newID = `${uuidv4()}-${Date.now()}`;
-
                     kioskSockets[kioskId].userSessionUUID = newID;
-
-                    if (userSessionIdWithKioskId[oldId] === kioskId) {
-                        delete userSessionIdWithKioskId[oldId];
-                        userSessionIdWithKioskId[newID] = kioskId;
-                    } else {
-                        if (Object.values(userSessionIdWithKioskId).includes(kioskId)) {
-                            const previousKey = Object.keys(userSessionIdWithKioskId).find(
-                                (key) => userSessionIdWithKioskId[key] === kioskId
-                            );
-                            delete userSessionIdWithKioskId[previousKey];
-                        }
-                        userSessionIdWithKioskId[newID] = kioskId;
-                    }
+                    delete userSessionIdWithKioskId[oldId];
+                    userSessionIdWithKioskId[newID] = kioskId;
 
                     if (userWithFiles[oldId] !== undefined) {
                         delete userWithFiles[oldId];
@@ -133,6 +135,7 @@ export function handleKioskConnection(ws, kioskId, kioskSockets) {
                         })
                     );
 
+                    await endPrintSession(oldId, kioskId);
                     break;
                 }
 
@@ -197,6 +200,7 @@ export function handleKioskConnection(ws, kioskId, kioskSockets) {
                                 where: { id: s3UploadRecords[fileKey]?.recordId, userSessionNumber: ackSessionId },
                                 data: { kioskDownloadStatus: "failed" },
                             });
+                            if (pendingJob.recordId && pendingJob.paymentConfirmed) await reconcilePrint(pendingJob.recordId, "download-failed");
                             console.log(`⚠️ [Prisma] kioskDownloadStatus → failed for session: ${ackSessionId}`);
                         } catch (dbErr) {
                             console.error(`❌ [Prisma] Failed to update kioskDownloadStatus (fail): ${dbErr.message}`);
@@ -255,7 +259,11 @@ export function handleKioskConnection(ws, kioskId, kioskSockets) {
                             colorMode: updatedPendingJob.printOptions?.colorMode ?? "monochrome",
                         };
 
-                        sendToKiosk(kioskSockets, kioskId, printPayload.sections ? "print-sections" : "print-file-request-from-user-via-server", printPayload);
+                        const dispatched = await dispatchPaidPrint(updatedPendingJob.recordId, kioskId, printPayload);
+                        if (!dispatched) {
+                            await reconcilePrint(updatedPendingJob.recordId, "dispatch-failed");
+                            break;
+                        }
 
                         if (updatedPendingJob.fileKey && s3UploadRecords[updatedPendingJob.fileKey]) {
                             s3UploadRecords[updatedPendingJob.fileKey].status = printPayload.sections ? "printing-sections" : "printing";
@@ -356,74 +364,7 @@ export function handleKioskConnection(ws, kioskId, kioskSockets) {
                             updatedAt: new Date().toISOString(),
                         };
 
-                        // ── Prisma: UPDATE isPrinted flag ──
-                        try {
-                            await prisma.noAuthUser.updateMany({
-                                where: { userSessionNumber: sessionId },
-                                data: {
-                                    isPrinted: printSuccess,
-                                    printStatus: printSuccess ? "success" : "failed",
-                                    printedAt: printSuccess ? new Date() : null,
-                                },
-                            });
-                            console.log(`✅ [Prisma] isPrinted → ${printSuccess}, printStatus → ${printSuccess ? "success" : "failed"} for session: ${sessionId}`);
-                        } catch (dbErr) {
-                            console.error(`❌ [Prisma] Failed to update isPrinted: ${dbErr.message}`);
-                        }
-
-                        // ── AUTO-REFUND on print failure ──
-                        if (!printSuccess) {
-                            try {
-                                const records = await prisma.noAuthUser.findMany({
-                                    where: { userSessionNumber: sessionId },
-                                    orderBy: { createdAt: "desc" },
-                                    take: 1,
-                                    select: {
-                                        razorpayPaymentId: true,
-                                        paymentStatus: true,
-                                        paymentAmount: true,
-                                    },
-                                });
-
-                                const record = records[0];
-                                if (record?.razorpayPaymentId && record.paymentStatus === "success") {
-                                    console.log(`\n🔄 [Auto-Refund] Print failed for session ${sessionId}. Initiating refund...`);
-                                    console.log(`   ├─ paymentId : ${record.razorpayPaymentId}`);
-                                    console.log(`   └─ amount    : Rs ${record.paymentAmount}`);
-
-                                    const refund = await initiateRefund(
-                                        record.razorpayPaymentId,
-                                        record.paymentAmount ? Math.round(record.paymentAmount * 100) : null,
-                                        { sessionId, reason: "Print job failed — automatic refund" }
-                                    );
-
-                                    await prisma.noAuthUser.updateMany({
-                                        where: { userSessionNumber: sessionId },
-                                        data: {
-                                            paymentStatus: "refunded",
-                                            refundId: refund.id,
-                                            refundAmount: refund.amount / 100,
-                                            refundStatus: refund.status,
-                                            refundTimestamp: new Date(),
-                                        },
-                                    });
-
-                                    // Update in-memory status so frontend sees refund info
-                                    printJobStatusBySession[sessionId] = {
-                                        ...printJobStatusBySession[sessionId],
-                                        refundStatus: "refunded",
-                                        refundId: refund.id,
-                                        refundAmount: refund.amount / 100,
-                                    };
-
-                                    console.log(`   ✅ Auto-refund successful: ${refund.id}`);
-                                } else {
-                                    console.log(`   ℹ️  No eligible payment found for auto-refund (session: ${sessionId})`);
-                                }
-                            } catch (refundErr) {
-                                console.error(`   ❌ Auto-refund failed for session ${sessionId}: ${refundErr.message}`);
-                            }
-                        }
+                        await recordLegacyResult(kioskId, sessionId, printSuccess);
                     }
                     break;
                 }
@@ -467,79 +408,10 @@ export function handleKioskConnection(ws, kioskId, kioskSockets) {
                             }
                         ).catch(err => console.error("Error updating print metrics:", err.message));
 
-                        // ── Prisma: UPDATE isPrinted → true on printed-status success ──
-                        if (sessionForKiosk) {
-                            try {
-                                await prisma.noAuthUser.updateMany({
-                                    where: { userSessionNumber: sessionForKiosk },
-                                    data: {
-                                        isPrinted: true,
-                                        printStatus: "success",
-                                        printedAt: new Date(),
-                                    },
-                                });
-                                console.log(`✅ [Prisma] isPrinted → true (printed-status success) for session: ${sessionForKiosk}`);
-                            } catch (dbErr) {
-                                console.error(`❌ [Prisma] isPrinted update failed (printed-status): ${dbErr.message}`);
-                            }
-                        }
                     }
 
-                    // ── AUTO-REFUND on printed-status failed/error ──
-                    if (sessionForKiosk && (msg.status === "failed" || msg.status === "error" || msg.status === "print-failed")) {
-                        try {
-                            await prisma.noAuthUser.updateMany({
-                                where: { userSessionNumber: sessionForKiosk },
-                                data: {
-                                    printStatus: "failed",
-                                    isPrinted: false,
-                                },
-                            });
-
-                            const records = await prisma.noAuthUser.findMany({
-                                where: { userSessionNumber: sessionForKiosk },
-                                orderBy: { createdAt: "desc" },
-                                take: 1,
-                                select: {
-                                    razorpayPaymentId: true,
-                                    paymentStatus: true,
-                                    paymentAmount: true,
-                                },
-                            });
-
-                            const record = records[0];
-                            if (record?.razorpayPaymentId && record.paymentStatus === "success") {
-                                console.log(`\n🔄 [Auto-Refund] printed-status failed for session ${sessionForKiosk}. Initiating refund...`);
-
-                                const refund = await initiateRefund(
-                                    record.razorpayPaymentId,
-                                    record.paymentAmount ? Math.round(record.paymentAmount * 100) : null,
-                                    { sessionId: sessionForKiosk, reason: "Print failed (printed-status) — automatic refund" }
-                                );
-
-                                await prisma.noAuthUser.updateMany({
-                                    where: { userSessionNumber: sessionForKiosk },
-                                    data: {
-                                        paymentStatus: "refunded",
-                                        refundId: refund.id,
-                                        refundAmount: refund.amount / 100,
-                                        refundStatus: refund.status,
-                                        refundTimestamp: new Date(),
-                                    },
-                                });
-
-                                printJobStatusBySession[sessionForKiosk] = {
-                                    ...printJobStatusBySession[sessionForKiosk],
-                                    refundStatus: "refunded",
-                                    refundId: refund.id,
-                                    refundAmount: refund.amount / 100,
-                                };
-
-                                console.log(`   ✅ Auto-refund successful (printed-status): ${refund.id}`);
-                            }
-                        } catch (refundErr) {
-                            console.error(`   ❌ Auto-refund failed (printed-status) for session ${sessionForKiosk}: ${refundErr.message}`);
-                        }
+                    if (sessionForKiosk && ["success", "failed", "error", "print-failed"].includes(msg.status)) {
+                        await recordLegacyResult(kioskId, sessionForKiosk, msg.status === "success");
                     }
 
                     // Forward to all admins
@@ -626,21 +498,6 @@ export function handleKioskConnection(ws, kioskId, kioskSockets) {
             }
         } catch (err) {
             console.error(`⚠️ Invalid message format from kiosk ${kioskId}:`, message.toString());
-        }
-    });
-
-    ws.on("close", () => {
-        console.log(`🚪 Kiosk disconnected: ${kioskId}`);
-        if (kioskSockets[kioskId]) {
-            kioskSockets[kioskId].kiosk = null;
-            if (kioskSockets[kioskId].agent) {
-                kioskSockets[kioskId].agent.send(
-                    JSON.stringify({
-                        type: "restart-kiosk-now",
-                        data: { msg: `Kiosk ${kioskId} disconnected. Please restart.` },
-                    })
-                );
-            }
         }
     });
 

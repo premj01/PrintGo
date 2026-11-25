@@ -1,3 +1,4 @@
+import { reconcilePrint } from "../../services/printRefunds.js";
 import { sectionStatus } from "../../services/sectionResults.js";
 import { buildSections } from "../../services/printSections.js";
 import express from "express";
@@ -10,7 +11,7 @@ import {
     s3UploadRecords,
     pendingS3PrintJobs,
 } from "../../state/runtimeStore.js";
-import { printFile, requestKioskS3Download } from "../../ws/services/printer.service.js";
+import { dispatchPaidPrint, requestKioskS3Download } from "../../ws/services/printer.service.js";
 import { createSignedDownloadUrl, createSignedUploadUrl } from "../../services/s3Storage.service.js";
 import { verifyToken } from "../../util/jwt.util.js";
 import prisma from "../../config/prisma.js";
@@ -126,6 +127,7 @@ router.post("/upload-url", requireUserAuth, async (req, res) => {
                     userSessionNumber: sessionId,
                     kioskId: kioskId,
                     fileName: safeName,
+                    fileConfig: { fileKey },
                     s3UploadStatus: "pending",
                     kioskDownloadStatus: "pending",
                     paymentStatus: "pending",
@@ -338,17 +340,17 @@ router.post("/start-print", requireUserAuth, async (req, res) => {
             .find(queue => queue?.name && queue.name !== "dummy")?.name || null;
         const meta = fileRecord.metadata?.bwPageCount !== undefined ? fileRecord.metadata : printMeta;
         let sections;
-        let paid;
+        const paid = await prisma.noAuthUser.findFirst({
+            where: { id: fileRecord.recordId, userSessionNumber: sessionId, kioskId, paymentStatus: "success", refundStatus: null },
+            orderBy: { createdAt: "desc" },
+        });
+        if (!paid?.razorpayPaymentId) return res.status(409).json({ success: false, message: "Verified payment required." });
         if (meta && Object.keys(meta).length) {
             try {
                 sections = buildSections(meta, printers);
             } catch (error) {
                 return res.status(400).json({ success: false, message: error.message });
             }
-            paid = await prisma.noAuthUser.findFirst({
-                where: { id: fileRecord.recordId, userSessionNumber: sessionId, kioskId, paymentStatus: "success" },
-                orderBy: { createdAt: "desc" },
-            });
             if (!paid?.razorpayPaymentId || Math.round(paid.paymentAmount * 100) !== sections.reduce((sum, part) => sum + part.amount, 0)) {
                 return res.status(409).json({ success: false, message: "Verified payment must match the selected pages." });
             }
@@ -367,40 +369,36 @@ router.post("/start-print", requireUserAuth, async (req, res) => {
         };
 
         // ── Prisma: UPDATE record — print config + payment confirmed ──
-        try {
-            const printConfig = {
-                ...(paid?.fileConfig?.billing && { billing: paid.fileConfig.billing }),
-                ...(sections && { sections, fileKey, revision: 0 }),
-                copies: copies || 1,
-                printer: printerToUse || null,
-                orientation: orientation || "portrait",
-                paperSize: paperSize || "A4",
-                sides: sides || "one-sided",
-                pageRanges: pageRanges || null,
-                fitToPage: fitToPage !== undefined ? fitToPage : true,
-                colorMode: colorMode || "color",
-            };
+        const printConfig = {
+            fileKey,
+            awaitingDispatch: true,
+            ...(paid?.fileConfig?.billing && { billing: paid.fileConfig.billing }),
+            ...(sections && { sections, revision: 0 }),
+            copies: copies || 1,
+            printer: printerToUse || null,
+            orientation: orientation || "portrait",
+            paperSize: paperSize || "A4",
+            sides: sides || "one-sided",
+            pageRanges: pageRanges || null,
+            fitToPage: fitToPage !== undefined ? fitToPage : true,
+            colorMode: colorMode || "color",
+        };
 
-            const updatedRecord = await prisma.noAuthUser.updateMany({
-                where: sections ? { id: paid.id, isPrintStarted: false } : { userSessionNumber: sessionId },
-                data: {
-                    fileConfig: printConfig,
-                    ...(sections && { isPrintStarted: true }),
-                    printStatus: "pending",
-                },
-            });
+        const updatedRecord = await prisma.noAuthUser.updateMany({
+            where: { id: paid.id, isPrintStarted: false, isPrinted: false, refundStatus: null, paymentStatus: "success" },
+            data: {
+                fileConfig: printConfig,
+                isPrintStarted: true,
+                printStatus: "pending",
+            },
+        });
 
-            if (!updatedRecord.count && sections) return res.status(409).json({ success: false, message: "This payment already has a print job." });
-            console.log(`\n✅ [Prisma] NoAuthUser UPDATED (start-print) for session: ${sessionId}`);
-            console.log(`   ├─ matchedCount   : ${updatedRecord.count}`);
-            console.log(`   ├─ fileConfig     :`, JSON.stringify(printConfig));
-            console.log(`   ├─ paymentStatus  : success`);
-            console.log(`   └─ printStatus    : pending`);
-        } catch (dbErr) {
-            if (sections) throw dbErr;
-            console.error(`\n❌ [Prisma] Failed to UPDATE NoAuthUser (start-print) for session: ${sessionId}`);
-            console.error(`   └─ error: ${dbErr.message}`);
-        }
+        if (!updatedRecord.count) return res.status(409).json({ success: false, message: "This payment already has a print job." });
+        console.log(`\n✅ [Prisma] NoAuthUser UPDATED (start-print) for session: ${sessionId}`);
+        console.log(`   ├─ matchedCount   : ${updatedRecord.count}`);
+        console.log(`   ├─ fileConfig     :`, JSON.stringify(printConfig));
+        console.log(`   ├─ paymentStatus  : success`);
+        console.log(`   └─ printStatus    : pending`);
 
         pendingS3PrintJobs[sessionId] = {
             ...pendingS3PrintJobs[sessionId],
@@ -410,6 +408,7 @@ router.post("/start-print", requireUserAuth, async (req, res) => {
             fileName,
             printOptions: mergedPrintOptions,
             paymentConfirmed: true,
+            recordId: paid.id,
             createdAt: existingPending.createdAt || new Date().toISOString(),
             updatedAt: new Date().toISOString(),
         };
@@ -418,7 +417,7 @@ router.post("/start-print", requireUserAuth, async (req, res) => {
         const downloadedFileName = pendingJob.downloadedFileName || fileName;
 
         if (pendingJob.downloadStatus === "success") {
-            const dispatched = printFile(kioskId, {
+            const dispatched = await dispatchPaidPrint(paid.id, kioskId, {
                 fileName: downloadedFileName,
                 sessionId,
                 ...mergedPrintOptions,
@@ -441,20 +440,7 @@ router.post("/start-print", requireUserAuth, async (req, res) => {
                 delete pendingS3PrintJobs[sessionId];
             }
 
-            // ── Prisma: UPDATE print status after dispatch ──
-            try {
-                await prisma.noAuthUser.updateMany({
-                    where: { userSessionNumber: sessionId, ...(sections && { id: paid.id }), printStatus: "pending" },
-                    data: {
-                        printStatus: dispatched ? "printing" : "failed",
-                        isPrintStarted: dispatched,
-                        printedAt: sections ? null : dispatched ? new Date() : null,
-                    },
-                });
-                console.log(`   ✅ [Prisma] printStatus → ${dispatched ? "printing" : "failed"}, isPrintStarted → ${dispatched}`);
-            } catch (dbErr) {
-                console.error(`   ❌ [Prisma] printStatus update failed: ${dbErr.message}`);
-            }
+            if (!dispatched) await reconcilePrint(paid.id, "dispatch-failed");
 
             console.log(`\n🖨️  [start-print] Print dispatched: ${dispatched}`);
 
@@ -558,9 +544,18 @@ router.get("/print-status", async (req, res) => {
 
     const kioskId = userSessionIdWithKioskId[sessionId] || null;
     const current = printJobStatusBySession[sessionId];
-    if (!current || current.sections) {
-        const saved = await prisma.noAuthUser.findFirst({ where: { userSessionNumber: sessionId }, orderBy: { createdAt: "desc" } });
-        if (saved?.fileConfig?.revision > 0) return res.json({ sessionId, ...sectionStatus(saved) });
+    const paymentId = typeof req.query.paymentId === "string" ? req.query.paymentId : undefined;
+    const checkSaved = req.query.saved === "1";
+    if (paymentId || checkSaved || !current || current.sections || ["failed", "print-failed", "partially-printed"].includes(current.status)) {
+        const saved = await prisma.noAuthUser.findFirst({
+            where: { userSessionNumber: sessionId, ...(paymentId && { razorpayPaymentId: paymentId }) },
+            orderBy: { createdAt: "desc" },
+        });
+        if (paymentId && !saved) return res.status(404).json({ message: "Payment not found in this session" });
+        if (saved && (checkSaved || !current || saved.refundStatus || saved.isPrinted || saved.fileConfig?.revision > 0 ||
+            (paymentId && (!current.fileKey || current.fileKey !== saved.fileConfig?.fileKey)))) {
+            return res.json({ sessionId, ...sectionStatus(saved) });
+        }
     }
     const status = current || {
         status: "waiting",

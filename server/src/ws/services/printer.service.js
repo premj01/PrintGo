@@ -1,3 +1,5 @@
+import prisma from "../../config/prisma.js";
+import { userSessionIdWithKioskId } from "../../state/runtimeStore.js";
 /**
  * Printer Service
  * ───────────────
@@ -78,6 +80,20 @@ export function printFile(kioskId, options = {}) {
     if (kioskSockets[kioskId]?.kiosk?.readyState !== 1) return false;
     sendToKiosk(kioskSockets, kioskId, options.sections ? "print-sections" : "print-file-request-from-user-via-server", payload);
     return true;
+}
+
+// Both immediate and download-ack dispatch must win the same database claim.
+export async function dispatchPaidPrint(recordId, kioskId, options) {
+    const claimed = await prisma.noAuthUser.updateMany({
+        where: { id: recordId, userSessionNumber: options.sessionId, kioskId, paymentStatus: "success",
+            printStatus: "pending", refundStatus: null, isPrinted: false },
+        data: { printStatus: "printing", isPrintStarted: true },
+    });
+    if (!claimed.count) return false;
+    if (userSessionIdWithKioskId[options.sessionId] === kioskId && printFile(kioskId, options)) return true;
+    await prisma.noAuthUser.updateMany({ where: { id: recordId, printStatus: "printing", refundStatus: null },
+        data: { printStatus: "failed", isPrintStarted: false } });
+    return false;
 }
 
 // ─── Request S3 Download ────────────────────────────────────────────────────

@@ -53,7 +53,6 @@ export default function PaymentPage() {
     const [paymentId, setPaymentId] = useState<string | null>(null);
     const [alreadyStarted, setAlreadyStarted] = useState(false);
     const [openBillAfterPayment, setOpenBillAfterPayment] = useState(false);
-    const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
     const [mergedPdfBlob, setMergedPdfBlob] = useState<Blob | null>(null);
     const [isLoaded, setIsLoaded] = useState(false);
@@ -110,26 +109,6 @@ export default function PaymentPage() {
             return false;
         }
     }, []);
-
-    const stopPolling = useCallback(() => {
-        if (pollTimerRef.current) {
-            clearInterval(pollTimerRef.current);
-            pollTimerRef.current = null;
-        }
-    }, []);
-
-    const startPolling = useCallback(() => {
-        stopPolling();
-
-        void pollDownloadStatus();
-
-        pollTimerRef.current = setInterval(async () => {
-            const shouldStop = await pollDownloadStatus();
-            if (shouldStop) {
-                stopPolling();
-            }
-        }, 3000);
-    }, [pollDownloadStatus, stopPolling]);
 
     // ── Upload PDF in background ──
     useEffect(() => {
@@ -188,26 +167,20 @@ export default function PaymentPage() {
         void prepareInBackground();
     }, [mergedPdfBlob, meta]);
 
-    // ── Polling Effect ──
     useEffect(() => {
-        if (!isPaid || !preparedFileKey) {
-            return;
-        }
-
-        if (downloadPhase === "downloaded") {
-            stopPolling();
-            return;
-        }
-
-        startPolling();
-    }, [isPaid, preparedFileKey, downloadPhase, startPolling, stopPolling]);
-
-    // ── Cleanup Polling on Unmount ──
-    useEffect(() => {
-        return () => {
-            stopPolling();
+        if (!isPaid || !preparedFileKey) return;
+        let closed = false;
+        let attempts = 0;
+        let timer: ReturnType<typeof setTimeout>;
+        const check = async () => {
+            attempts++;
+            if (await pollDownloadStatus() || closed) return;
+            if (attempts < 5) timer = setTimeout(check, 3000);
+            else setError("Download is still unconfirmed. Open print status to check the job and any refund.");
         };
-    }, [stopPolling]);
+        void check();
+        return () => { closed = true; clearTimeout(timer); };
+    }, [isPaid, preparedFileKey, pollDownloadStatus]);
 
     // ── Conditional Returns ──
     if (!isLoaded) {
@@ -439,7 +412,7 @@ export default function PaymentPage() {
                         ) : (
                             <>
                                 <CustomerBill initialOpen={openBillAfterPayment} paymentId={paymentId} />
-                                <Button variant="outline" className="gap-2" disabled={automaticPrint.loading} onClick={() => navigate("/printing")}><Printer className="h-4 w-4" />View print status</Button>
+                                <Button variant="outline" className="gap-2" disabled={automaticPrint.loading} onClick={() => navigate("/printing", { state: { paymentId } })}><Printer className="h-4 w-4" />View print status</Button>
                             </>
                         )}
                     </div>

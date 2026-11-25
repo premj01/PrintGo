@@ -6,6 +6,7 @@ import { registerRoutes } from "../routes/index.js";
 export function createApp() {
     const app = express();
 
+    app.use("/payment/webhook", express.raw({ type: "application/json" }));
     app.use(express.json());
     // app.use(cors(corsOptions));
     app.use(cors({
