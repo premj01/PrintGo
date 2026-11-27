@@ -88,7 +88,7 @@ export function handleAdminConnection(ws, adminSessionId) {
     const getKiosks = () => Object.keys(kioskSockets).map((id) => ({
         kioskId: id,
         kioskConnected: !!kioskSockets[id]?.kiosk,
-        agentConnected: !!kioskSockets[id]?.agent,
+        agentConnected: kioskSockets[id]?.agent?.readyState === 1,
         userSessionUUID: kioskSockets[id]?.userSessionUUID ?? null,
         agentMeta: kioskSockets[id]?.agentMeta ?? null,
         status: kioskSockets[id]?.status ?? "unknown",
@@ -119,6 +119,16 @@ export function handleAdminConnection(ws, adminSessionId) {
         // Accept both modern `data.kioskId` and legacy `targetKioskId` shapes.
         const kioskId = data?.kioskId ?? msg?.targetKioskId;
 
+        const controlCommands = new Set([
+            "start-kiosk", "start-kiosk-request", "stop-kiosk", "stop-kiosk-request",
+            "restart-kiosk", "restart-kiosk-request", "restart-system",
+        ]);
+        const owner = kioskSockets[kioskId]?.lockedByAdmin;
+        if (controlCommands.has(type) && owner && owner !== adminSessionId) {
+            send(ws, "kiosk-command-result", { kioskId, success: false, stderr: "Another administrator is managing this kiosk." });
+            return;
+        }
+
         switch (type) {
 
             // ══════════════════════════════════════════════════════════════
@@ -129,7 +139,7 @@ export function handleAdminConnection(ws, adminSessionId) {
                 const list = Object.keys(kioskSockets).map((id) => ({
                     kioskId: id,
                     kioskConnected: !!kioskSockets[id]?.kiosk,
-                    agentConnected: !!kioskSockets[id]?.agent,
+                    agentConnected: kioskSockets[id]?.agent?.readyState === 1,
                     userSessionUUID: kioskSockets[id]?.userSessionUUID ?? null,
                     agentMeta: kioskSockets[id]?.agentMeta ?? null,
                     status: kioskSockets[id]?.status ?? "unknown",
@@ -206,7 +216,7 @@ export function handleAdminConnection(ws, adminSessionId) {
                             kiosk: {
                                 ...dbKiosk,
                                 liveConnected: !!socketStatus.kiosk,
-                                agentConnected: !!socketStatus.agent
+                                agentConnected: socketStatus.agent?.readyState === 1
                             },
                             kioskId
                         });
@@ -310,14 +320,14 @@ export function handleAdminConnection(ws, adminSessionId) {
 
                 // Check if kiosk exists in runtime
                 if (!kioskSockets[kioskId]) {
-                    send(ws, "view-kiosk-result", { success: false, message: "Kiosk not found in runtime state" });
+                    send(ws, "view-kiosk-result", { kioskId, success: false, message: "Kiosk not found in runtime state" });
                     break;
                 }
 
                 const currentLock = kioskSockets[kioskId].lockedByAdmin;
                 if (currentLock && currentLock !== adminSessionId) {
                     const otherAdmin = adminSockets[currentLock]?.adminInfo?.username || "Another Admin";
-                    send(ws, "view-kiosk-result", {
+                    send(ws, "view-kiosk-result", { kioskId,
                         success: false,
                         message: `Kiosk is currently being managed by ${otherAdmin}`,
                         lockedBy: otherAdmin
@@ -331,7 +341,7 @@ export function handleAdminConnection(ws, adminSessionId) {
                     adminSockets[adminSessionId].viewingKioskId = kioskId;
                 }
 
-                send(ws, "view-kiosk-result", { success: true, kioskId, message: "Exclusive access granted" });
+                send(ws, "view-kiosk-result", { kioskId, success: true, kioskId, message: "Exclusive access granted" });
 
                 // Broadcast update to all admins so they see it's locked
                 const updatedList = Object.keys(kioskSockets).map(id => ({

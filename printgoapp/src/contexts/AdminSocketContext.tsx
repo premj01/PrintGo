@@ -23,34 +23,35 @@ export function AdminSocketProvider({ children }: { children: ReactNode }) {
             return;
         }
 
-        const wsUrl = `${ENV.WS_BASE_URL}/?role=admin&token=${token}`;
-        const ws = new WebSocket(wsUrl);
-        wsRef.current = ws;
-
-        ws.onopen = () => {
-            console.log("🟢 Admin WebSocket connected");
-            setSocket(ws);
+        let disposed = false;
+        let retryTimer: ReturnType<typeof setTimeout>;
+        const connect = () => {
+            if (disposed) return;
+            const ws = new WebSocket(`${ENV.WS_BASE_URL}/?role=admin&token=${token}`);
+            wsRef.current = ws;
+            ws.onopen = () => setSocket(ws);
+            ws.onmessage = (event) => {
+                try {
+                    const msg = JSON.parse(event.data);
+                    setLastMessage({ ...msg, _ts: Date.now() });
+                } catch (error) {
+                    console.error("Failed to parse admin WS message", error);
+                }
+            };
+            ws.onerror = (error) => console.error("Admin WebSocket error", error);
+            ws.onclose = () => {
+                if (wsRef.current === ws) {
+                    setSocket(null);
+                    wsRef.current = null;
+                }
+                if (!disposed) retryTimer = setTimeout(connect, 3000);
+            };
         };
-
-        ws.onmessage = (event) => {
-            try {
-                const msg = JSON.parse(event.data);
-                setLastMessage({ ...msg, _ts: Date.now() }); // Include timestamp to force updates even on identical payloads
-            } catch (err) {
-                console.error("Failed to parse admin WS message", err);
-            }
-        };
-
-        ws.onerror = (error) => console.error("Admin WebSocket error", error);
-
-        ws.onclose = () => {
-            console.log("🔴 Admin WebSocket disconnected");
-            setSocket(null);
-            wsRef.current = null;
-        };
-
+        connect();
         return () => {
-            if (ws.readyState === WebSocket.OPEN) ws.close();
+            disposed = true;
+            clearTimeout(retryTimer);
+            wsRef.current?.close();
         };
     }, [token]);
 

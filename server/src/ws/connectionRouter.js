@@ -132,14 +132,8 @@ export async function handleWebSocketConnection(ws, req) {
                 kioskSockets[kioskid].kiosk = null;
                 delete userSessionIdWithKioskId[kioskSockets[kioskid].userSessionUUID];
 
-                if (kioskSockets[kioskid].agent) {
-                    kioskSockets[kioskid].agent.send(
-                        JSON.stringify({
-                            type: "restart-kiosk-now",
-                            data: { msg: `Kiosk ${kioskid} disconnected. Please restart.` },
-                        })
-                    );
-                }
+                // PM2 owns crash recovery. A socket loss must not undo an admin Stop.
+
             }
         });
         return;
@@ -149,16 +143,6 @@ export async function handleWebSocketConnection(ws, req) {
         kioskSockets[kioskid].agent = ws;
         handleAgentConnection(ws, kioskid, kioskSockets);
 
-        ws.on("close", () => {
-            if (kioskSockets[kioskid]?.agent !== ws) return;
-            console.log(`⚠️ Agent disconnected for kiosk: ${kioskid}`);
-            const previousKey = Object.keys(userSessionIdWithKioskId).find(
-                (key) => userSessionIdWithKioskId[key] === kioskid
-            );
-            delete userSessionIdWithKioskId[previousKey];
-            if (kioskSockets[kioskid].userSessionUUID) endPrintSession(kioskSockets[kioskid].userSessionUUID, kioskid).catch(error => console.error("Session refund check failed", error));
-            delete kioskSockets[kioskid];
-        });
         return;
     }
 

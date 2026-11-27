@@ -277,6 +277,8 @@ export function handleAgentConnection(ws, kioskId, sockets) {
     });
 
     ws.on("close", () => {
+        if (kioskSockets[kioskId]?.agent !== ws) return;
+        kioskSockets[kioskId].agent = null;
         console.log(`🚪 Agent disconnected for kiosk: ${kioskId}`);
 
         if (kioskSockets[kioskId]) {
@@ -302,7 +304,7 @@ export function handleAgentConnection(ws, kioskId, sockets) {
         }
 
         sendToAdmin("agent-disconnected", { kioskId });
-        delete sockets[kioskId];
+        // Keep the kiosk socket and its active customer session when only the agent disconnects.
     });
 
     ws.on("error", (err) => {

@@ -4,18 +4,53 @@ import axios from "axios";
 import { useAdminAuth } from "@/contexts/AdminAuthContext";
 import { useAdminSocket } from "@/contexts/AdminSocketContext";
 import { ENV } from "@/config/env";
-import { ArrowLeft, RefreshCw, Printer, Info, MapPin, TerminalSquare } from "lucide-react";
+import { ArrowLeft, Printer, Info, MapPin, TerminalSquare } from "lucide-react";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 
 export default function AdminKioskDetailPage() {
     const { kioskId } = useParams();
     const { token } = useAdminAuth();
-    const { lastMessage, sendCommand } = useAdminSocket();
+    const { socket, lastMessage, sendCommand } = useAdminSocket();
 
     const [kiosk, setKiosk] = useState<any>(null);
     const [loading, setLoading] = useState(true);
     const [saving, setSaving] = useState(false);
+
+    const [commandPending, setCommandPending] = useState<string | null>(null);
+    const [commandFeedback, setCommandFeedback] = useState("");
+    const [agentOnline, setAgentOnline] = useState(false);
+    const [lastHeartbeat, setLastHeartbeat] = useState<string | null>(null);
+    const [processes, setProcesses] = useState<any[]>([]);
+
+    useEffect(() => {
+        setAgentOnline(false);
+        setProcesses([]);
+        setCommandPending(null);
+        setCommandFeedback("");
+        if (!socket || !kioskId) return;
+        const refresh = () => sendCommand(kioskId, "get-kiosk-data");
+        refresh();
+        sendCommand(kioskId, "view-kiosk");
+        const timer = setInterval(refresh, 10000);
+        return () => clearInterval(timer);
+    }, [socket, kioskId]);
+
+    useEffect(() => {
+        if (!commandPending) return;
+        const timer = setTimeout(() => {
+            setCommandPending(null);
+            setCommandFeedback("No result received. Refresh status before retrying.");
+        }, 65000);
+        return () => clearTimeout(timer);
+    }, [commandPending]);
+
+    const controlKiosk = (command: string, confirmation?: string) => {
+        if (confirmation && !window.confirm(confirmation)) return;
+        setCommandPending(command);
+        setCommandFeedback("Command sent. Waiting for the agent...");
+        sendCommand(kioskId!, command);
+    };
 
     // Form states
     const [isActive, setIsActive] = useState(false);
@@ -50,12 +85,39 @@ export default function AdminKioskDetailPage() {
         const messageKioskId = lastMessage?.kioskId ?? lastMessage?.data?.kioskId;
         if (!lastMessage || messageKioskId !== kioskId) return;
 
+        const payload = lastMessage.data ?? lastMessage;
+        if (lastMessage.type === "get-kiosk-data-result" && payload.success) {
+            setAgentOnline(Boolean(payload.kiosk.agentConnected));
+            if (payload.kiosk.agentConnected && !agentOnline) sendCommand(kioskId!, "get-kiosk-status-request");
+        }
+        if (["agent-heartbeat", "agent-ready"].includes(lastMessage.type)) {
+            setAgentOnline(true);
+            setLastHeartbeat(payload.timestamp || new Date().toISOString());
+        }
+        if (lastMessage.type === "agent-disconnected") {
+            setAgentOnline(false);
+            setCommandPending(null);
+            setCommandFeedback("Agent disconnected. Controls will return when it reconnects.");
+        }
+        if (lastMessage.type === "kiosk-command-result") {
+            setCommandPending(null);
+            setCommandFeedback(payload.success ? (payload.stdout || "Command completed.") : (payload.stderr || "Command failed."));
+            sendCommand(kioskId!, "get-kiosk-status-request");
+        }
+        if (lastMessage.type === "kiosk-status-result" && Array.isArray(payload.processes)) {
+            setProcesses(payload.processes);
+        }
+        if (payload.dispatched === false) {
+            setCommandPending(null);
+            setCommandFeedback("Command could not be sent. The agent may be offline.");
+        }
+
         console.log("WS Data received:", lastMessage);
         if (lastMessage.type === "agent-heartbeat") {
             setKiosk((prev: any) => prev ? {
                 ...prev,
                 agentConnected: true,
-                machineDetails: { ...prev.machineDetails, lastSeenAt: lastMessage.timestamp }
+                machineDetails: { ...prev.machineDetails, lastSeenAt: payload.timestamp }
             } : null);
         } else if (
             lastMessage.type === "kiosk-status-result" ||
@@ -79,11 +141,11 @@ export default function AdminKioskDetailPage() {
             }
             fetchKiosk();
         } else if (lastMessage.type === "view-kiosk-result") {
-            if (lastMessage.success) {
+            if (payload.success) {
                 setLockedBy(null);
                 setIsViewDenied(false);
             } else {
-                setLockedBy(lastMessage.lockedBy || "Another Admin");
+                setLockedBy(payload.lockedBy || "Another Admin");
                 setIsViewDenied(true);
             }
         } else if (lastMessage.type === "kiosk-lock-update") {
@@ -164,10 +226,10 @@ export default function AdminKioskDetailPage() {
                     <div>
                         <h1 className="text-2xl font-bold flex items-center gap-3">
                             {kiosk.kioskName}
-                            {kiosk.agentConnected ? (
-                                <span className="bg-green-500/20 text-green-400 text-xs px-2 py-1 rounded border border-green-500/30">Online</span>
+                            {socket && agentOnline ? (
+                                <span className="bg-green-500/20 text-green-400 text-xs px-2 py-1 rounded border border-green-500/30">Agent online</span>
                             ) : (
-                                <span className="bg-red-500/20 text-red-400 text-xs px-2 py-1 rounded border border-red-500/30">Offline</span>
+                                <span className="bg-red-500/20 text-red-400 text-xs px-2 py-1 rounded border border-red-500/30">Agent offline</span>
                             )}
                         </h1>
                         <p className="text-gray-400 text-sm font-mono mt-1">{kiosk.kioskId}</p>
@@ -177,13 +239,6 @@ export default function AdminKioskDetailPage() {
                 <div className="flex gap-2">
                     <button
                         disabled={isViewDenied}
-                        onClick={() => sendCommand(kioskId!, "restart-kiosk-request")}
-                        className={`bg-orange-600 hover:bg-orange-700 text-white px-4 py-2 rounded flex items-center gap-2 text-sm font-medium transition ${isViewDenied ? 'opacity-50 cursor-not-allowed' : ''}`}
-                    >
-                        <RefreshCw className="w-4 h-4" /> Restart Services
-                    </button>
-                    <button
-                        disabled={isViewDenied}
                         onClick={toggleTerminal}
                         className={`bg-neutral-700 hover:bg-neutral-600 text-white px-4 py-2 rounded flex items-center gap-2 text-sm font-medium transition border border-neutral-600 ${isViewDenied ? 'opacity-50 cursor-not-allowed' : ''}`}
                     >
@@ -191,6 +246,33 @@ export default function AdminKioskDetailPage() {
                     </button>
                 </div>
             </div>
+
+            <section className="rounded-xl border border-neutral-700 bg-neutral-900 p-5 space-y-4">
+                <div>
+                    <h2 className="text-lg font-semibold text-white">Kiosk controls</h2>
+                    <p className="text-sm text-gray-400">Agent {socket && agentOnline ? "connected" : "offline"}
+                        {lastHeartbeat && ` · Last heartbeat ${new Date(lastHeartbeat).toLocaleTimeString()}`}
+                    </p>
+                </div>
+                <div className="flex flex-wrap gap-3">
+                    {[
+                        ["start-kiosk-request", "Start kiosk", ""],
+                        ["stop-kiosk-request", "Stop kiosk", "Stop the kiosk app? This can interrupt the current customer session."],
+                        ["restart-kiosk-request", "Restart kiosk", "Restart the kiosk app? This can interrupt the current customer session."],
+                        ["restart-system", "Reboot Raspberry Pi", "Reboot the Raspberry Pi? Active printing may be interrupted and the agent will disconnect temporarily."],
+                    ].map(([command, label, confirmation]) => (
+                        <button key={command} disabled={!socket || !agentOnline || isViewDenied || Boolean(commandPending)}
+                            onClick={() => controlKiosk(command, confirmation)}
+                            className="rounded bg-blue-600 px-4 py-2 text-sm text-white hover:bg-blue-700 disabled:opacity-40 disabled:cursor-not-allowed">
+                            {label}
+                        </button>
+                    ))}
+                    <button disabled={!socket || !agentOnline} onClick={() => sendCommand(kioskId!, "get-kiosk-status-request")}
+                        className="rounded border border-neutral-600 px-4 py-2 text-sm text-white disabled:opacity-40">Refresh status</button>
+                </div>
+                {commandFeedback && <p role="status" className="whitespace-pre-wrap text-sm text-gray-200">{commandFeedback}</p>}
+                {processes.map(process => <p key={process.name} className="text-sm text-gray-400">{process.name} · {process.status}</p>)}
+            </section>
 
             {isViewDenied && (
                 <div className="bg-red-500/10 border border-red-500/50 p-4 rounded-lg flex items-center justify-between text-red-200">
