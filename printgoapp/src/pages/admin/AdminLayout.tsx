@@ -1,6 +1,6 @@
 import { Outlet, Navigate, Link, useLocation } from "react-router-dom";
 import { useAdminAuth } from "@/contexts/AdminAuthContext";
-import { LayoutDashboard, Server, Settings, LogOut, Map, Users } from "lucide-react";
+import { LayoutDashboard, Server, Settings, LogOut, Map, Users, Inbox } from "lucide-react";
 
 export function AdminLayout() {
     const { user, loading, logout } = useAdminAuth();
@@ -14,6 +14,7 @@ export function AdminLayout() {
     const navItems = [
         { name: "Dashboard", path: "/admin", icon: LayoutDashboard },
         { name: "Regions", path: "/admin/regions", icon: Map },
+        { name: "Support Tickets", path: "/admin/support-tickets", icon: Inbox },
         { name: "Settings", path: "/admin/settings", icon: Settings },
     ];
 

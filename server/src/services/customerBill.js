@@ -1,3 +1,4 @@
+import { receiptSupportLink } from "./supportLink.js";
 import { buildSections } from "./printSections.js";
 
 const escapeHtml = value => String(value ?? "").replace(/[&<>"']/g, char => ({
@@ -32,6 +33,7 @@ export function renderCustomerBill(record) {
         // Historical records may have no page breakdown. Do not invent one.
         items = [{ description: "Document printing", quantity: 1, unitAmount: total, amount: total }];
     }
+    const supportUrl = receiptSupportLink(record);
     const receipt = `PG-${record.id}`;
     const paidAt = record.paymentTimestamp ? new Date(record.paymentTimestamp).toLocaleString("en-IN", {
         timeZone: "Asia/Kolkata", dateStyle: "medium", timeStyle: "short",
@@ -55,6 +57,7 @@ export function renderCustomerBill(record) {
         ...items.map(item => `${item.description}: ${item.quantity} x ${money(item.unitAmount)} = ${money(item.amount)}`),
         `Total paid: ${money(total)} (INR)`, refundText, "",
         "This receipt confirms your payment. Printing and any subsequent refund are tracked separately in PrintGo.",
+        "For payment issues or refund requests, contact support: " + supportUrl,
         "Thank you for printing with PrintGo.",
     ].filter(Boolean).join("\n");
     const html = `<!doctype html>
@@ -73,7 +76,7 @@ ${details.map(([label, value]) => `<tr><td style="width:32%;padding:7px 8px 7px 
 <tbody>${items.map(item => `<tr><td style="padding:14px 8px;border-bottom:1px solid #e6ebe2">${escapeHtml(item.description)}</td><td align="right" style="padding:14px 8px;border-bottom:1px solid #e6ebe2">${item.quantity}</td><td align="right" style="padding:14px 8px;border-bottom:1px solid #e6ebe2;white-space:nowrap">${money(item.unitAmount)}</td><td align="right" style="padding:14px 8px;border-bottom:1px solid #e6ebe2;white-space:nowrap">${money(item.amount)}</td></tr>`).join("")}</tbody>
 </table><p style="margin:24px 0 8px;text-align:right;color:#647067">Total paid (INR)</p><p style="margin:0;text-align:right;font-size:30px;font-weight:bold;color:#203d2b">${money(total)}</p>
 ${refundText ? `<p style="padding:14px;background:#fff5df;border-radius:8px;font-size:13px">${escapeHtml(refundText)}</p>` : ""}
-<p style="margin:28px 0 0;color:#647067;font-size:12px;line-height:1.6">This receipt confirms your payment. Printing and any subsequent refund are tracked separately in PrintGo.</p></td></tr>
+<p style="margin:28px 0 0;color:#647067;font-size:12px;line-height:1.6">This receipt confirms your payment. Printing and any subsequent refund are tracked separately in PrintGo.</p><p style="margin:18px 0 0"><a href="${escapeHtml(supportUrl)}" style="display:inline-block;background:#203d2b;color:#fff;padding:12px 16px;border-radius:6px;font-weight:bold">Payment issue or refund? Contact support</a></p></td></tr>
 <tr><td style="padding:20px 28px;background:#f0f5e8;color:#52634c;font-size:12px">Thank you for printing with PrintGo.</td></tr>
 </table></td></tr></table></body></html>`;
     return { subject: `Your PrintGo bill | ${receipt}`, html, text };

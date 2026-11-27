@@ -142,7 +142,7 @@ router.post("/verify-payment", requireUserAuth, async (req, res) => {
 
         // Persist the verified payment before the client can request printing.
         const verified = await prisma.noAuthUser.updateMany({
-            where: { userSessionNumber: sessionId, razorpayOrderId: razorpay_order_id, paymentStatus: { in: ["order_created", "success"] } },
+            where: { userSessionNumber: sessionId, razorpayOrderId: razorpay_order_id, paymentStatus: "order_created" },
             data: {
                 paymentStatus: "success",
                 razorpayPaymentId: razorpay_payment_id,
@@ -151,7 +151,12 @@ router.post("/verify-payment", requireUserAuth, async (req, res) => {
                 paymentTimestamp: new Date(),
             },
         });
-        if (!verified.count) return res.status(409).json({ success: false, message: "Payment order does not match this session." });
+        if (!verified.count) {
+            const existing = await prisma.noAuthUser.findFirst({ where: { userSessionNumber: sessionId,
+                razorpayOrderId: razorpay_order_id, razorpayPaymentId: razorpay_payment_id,
+                paymentStatus: { in: ["success", "refunded", "partially_refunded"] } } });
+            if (!existing) return res.status(409).json({ success: false, message: "Payment order does not match this session." });
+        }
 
         await settleClosedOrder(razorpay_order_id);
         return res.json({
@@ -199,6 +204,15 @@ router.post("/webhook", async (req, res) => {
                 data: { paymentStatus: "success", razorpayPaymentId: payment.id,
                     transactionId: payment.id, paymentTimestamp: new Date() },
             });
+            // Checkout knows the gateway; the signed capture identifies the funding method.
+            const methods = { upi: "UPI", card: "Card", netbanking: "Net banking", wallet: "Wallet",
+                emi: "EMI", paylater: "Pay later", bank_transfer: "Bank transfer" };
+            if (Object.hasOwn(methods, payment.method)) {
+                await prisma.noAuthUser.updateMany({
+                    where: { razorpayOrderId: payment.order_id, razorpayPaymentId: payment.id, paymentMethod: "Razorpay" },
+                    data: { paymentMethod: methods[payment.method] },
+                });
+            }
             await settleClosedOrder(payment.order_id);
         }
     }

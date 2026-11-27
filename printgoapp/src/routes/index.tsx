@@ -1,3 +1,5 @@
+import SupportPage from "@/pages/SupportPage";
+import AdminSupportPage from "@/pages/admin/AdminSupportPage";
 import { createBrowserRouter } from "react-router-dom";
 import { RootLayout } from "@/components/layout";
 
@@ -52,6 +54,7 @@ export const router = createBrowserRouter([
             { path: "*", element: <NotFoundPage /> },
         ],
     },
+    { path: "/support", element: <SupportPage /> },
     // Routes outside the main layout (no Navbar/Footer)
     { path: "/kioskRedirect", element: <KioskRedirectPage /> },
     { path: "/kisokRedirect", element: <KioskRedirectPage /> },
@@ -74,6 +77,8 @@ export const router = createBrowserRouter([
             { path: "regions", element: <AdminDashboardPage /> }, // Region index is part of dashboard for now
             { path: "regions/:regionName", element: <AdminRegionPage /> },
             { path: "kiosk/:kioskId", element: <AdminKioskDetailPage /> },
+            { path: "support-tickets", element: <AdminSupportPage /> },
+            { path: "support-tickets/:id", element: <AdminSupportPage /> },
             { path: "accounts", element: <AdminAccountsPage /> }
         ]
     }

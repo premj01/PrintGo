@@ -23,10 +23,14 @@ const table = {
         return { count: 1 };
     },
 };
+mock.module("../src/util/jwt.util.js", { namedExports: { verifyToken: token => {
+    if (token !== "test-session-token") throw new Error("Invalid token");
+    return { userSessionNumber: "session" };
+} } });
 mock.module("../src/config/prisma.js", { defaultExport: { noAuthUser: table } });
 mock.module("../src/services/s3Storage.service.js", { namedExports: { deleteObjectByKey: async key => deletions.push(key) } });
 mock.module("../src/services/razorpay.service.js", { namedExports: {
-    createOrder: async () => {}, verifyPaymentSignature: () => false,
+    createOrder: async () => {}, verifyPaymentSignature: (_order, _payment, signature) => signature === "verified-test",
     initiateRefund: async (_, amount) => {
         refunds.push(amount);
         return { id: "refund", status: "processed" };
@@ -142,4 +146,42 @@ test("only a signed late capture settles a closed QR session, including on redel
     assert.equal(await deliver(signature), 200);
     assert.equal(row.paymentStatus, "refunded");
     assert.deepEqual(refunds, [500]);
+});
+
+test("approved support refund preserves completed printing and uses the automatic refund claim", async () => {
+    paidRow({ isPrinted: true, printStatus: "print-completed" });
+    await reconcilePrint("batch", "support-admin", { amount: 1 });
+    assert.deepEqual(refunds, []);
+    await Promise.all([1, 2].map(() => reconcilePrint("batch", "support-admin", { amount: 5 })));
+    assert.deepEqual(refunds, [500]);
+    assert.equal(row.printStatus, "print-completed");
+    assert.equal(row.isPrinted, true);
+});
+
+test("later refund notifications preserve the original refund time", async () => {
+    const timestamp = new Date("2026-11-01T00:00:00Z");
+    paidRow({ refundAmount: 5, refundId: "refund", refundStatus: "pending", refundTimestamp: timestamp });
+    await applyRefundResult({ id: "refund", payment_id: "payment", amount: 500, status: "processed" });
+    assert.equal(row.refundStatus, "processed");
+    assert.deepEqual(row.refundTimestamp, timestamp);
+});
+
+test("repeat checkout verification preserves the first successful payment timestamp", async () => {
+    const { default: paymentRoutes } = await import("../src/modules/payment/payment.routes.js");
+    const { userSessionIdWithKioskId } = await import("../src/state/runtimeStore.js");
+    userSessionIdWithKioskId.session = "kiosk";
+    try {
+        paidRow({ razorpayOrderId: "order", paymentStatus: "order_created", razorpayPaymentId: null });
+        const token = "test-session-token";
+        const verify = () => new Promise((resolve, reject) => {
+            const req = { method: "POST", url: "/verify-payment", headers: { authorization: "Bearer " + token },
+                body: { razorpay_order_id: "order", razorpay_payment_id: "payment", razorpay_signature: "verified-test" } };
+            paymentRoutes.handle(req, { json: resolve, status() { return this; } }, reject);
+        });
+        assert.equal((await verify()).success, true);
+        assert.ok(row.paymentTimestamp instanceof Date);
+        const first = row.paymentTimestamp;
+        assert.equal((await verify()).success, true);
+        assert.equal(row.paymentTimestamp, first);
+    } finally { delete userSessionIdWithKioskId.session; }
 });

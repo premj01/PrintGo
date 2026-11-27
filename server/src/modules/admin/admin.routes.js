@@ -1,3 +1,4 @@
+import adminSupportRoutes from "../support/adminSupport.routes.js";
 import express from "express";
 import { registerAdmin, loginAdmin, logoutAdmin, getMe, getAllAdmins, updateAdminStatus } from "./admin.auth.controller.js";
 import jwt from "jsonwebtoken";
@@ -36,6 +37,7 @@ router.post("/auth/logout", logoutAdmin);
 router.get("/auth/me", protectAdmin, getMe);
 
 // ── Admin Management Routes ──────────────────────────────────────────────────
+router.use("/support-tickets", protectAdmin, adminSupportRoutes);
 router.get("/accounts", protectAdmin, superAdminOnly, getAllAdmins);
 router.patch("/accounts/:id", protectAdmin, superAdminOnly, updateAdminStatus);
 

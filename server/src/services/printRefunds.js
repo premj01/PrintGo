@@ -15,7 +15,7 @@ export async function applyRefundResult(refund) {
     await payments.updateMany({
         where: { id: record.id, refundStatus: { in: ["requested", "needs-review", "pending"] },
             OR: [{ refundId: id }, { refundId: null }] },
-        data: { refundId: id, refundStatus: status, refundTimestamp: new Date(),
+        data: { refundId: id, refundStatus: status, refundTimestamp: record.refundTimestamp || new Date(),
             ...(status === "processed" && { paymentStatus: amount === Math.round(record.paymentAmount * 100)
                 ? "refunded" : "partially_refunded" }),
             ...(status === "failed" && { paymentStatus: "success" }) },
@@ -23,9 +23,10 @@ export async function applyRefundResult(refund) {
 }
 
 function settlement(record, reason) {
-    if (record.isPrinted || ["success", "print-completed"].includes(record.printStatus)) return;
     const total = Math.round(record.paymentAmount * 100);
     if (!Number.isSafeInteger(total) || total <= 0) return;
+    if (reason === "support-admin") return { amount: total, data: {} };
+    if (record.isPrinted || ["success", "print-completed"].includes(record.printStatus)) return;
     const config = record.fileConfig || {};
     const failed = ["failed", "print-failed"].includes(record.printStatus);
     const expired = reason === "session-ended";
@@ -48,24 +49,26 @@ function settlement(record, reason) {
 }
 
 // Claim one upload against its exact DB version before contacting Razorpay.
-export async function reconcilePrint(recordId, reason) {
+export async function reconcilePrint(recordId, reason, approval) {
     while (true) {
         const record = await payments.findUnique({ where: { id: recordId } });
         if (!record || record.paymentStatus !== "success" || !record.razorpayPaymentId ||
             record.refundStatus || record.refundId) return record;
+        if (reason === "support-admin" && approval?.amount !== record.paymentAmount) return record;
         const plan = settlement(record, reason);
         if (!plan?.amount) return record;
         const changed = await payments.updateMany({
-            where: { id: record.id, updatedAt: record.updatedAt, isPrinted: false, paymentStatus: "success",
+            where: { id: record.id, updatedAt: record.updatedAt, isPrinted: record.isPrinted, paymentStatus: "success",
                 refundStatus: null, refundId: null, printStatus: record.printStatus, isPrintStarted: record.isPrintStarted,
                 ...(record.fileConfig && { fileConfig: { equals: record.fileConfig } }) },
-            data: { ...plan.data, refundAmount: plan.amount / 100, refundStatus: "requested" },
+            data: { ...plan.data, refundAmount: plan.amount / 100, refundStatus: "requested", refundTimestamp: new Date() },
         });
         if (!changed.count) continue;
         const pending = pendingS3PrintJobs[record.userSessionNumber];
         if (pending?.recordId === record.id) delete pendingS3PrintJobs[record.userSessionNumber];
         try {
-            const notes = { recordId: record.id, sessionId: record.userSessionNumber, reason };
+            const notes = { recordId: record.id, sessionId: record.userSessionNumber, reason,
+                ...(approval && { ticketId: approval.ticketId, adminId: approval.adminId }) };
             const refund = await initiateRefund(record.razorpayPaymentId, plan.amount, notes);
             await applyRefundResult({ payment_id: record.razorpayPaymentId, amount: plan.amount, notes, ...refund });
         } catch (error) {

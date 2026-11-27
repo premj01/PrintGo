@@ -27,6 +27,8 @@ mock.module("resend", { namedExports: { Resend: class {
 const { default: billingRoutes } = await import("../src/modules/billing/billing.routes.js");
 
 beforeEach(() => {
+    process.env.SUPPORT_LINK_SECRET = "receipt-support-test";
+    process.env.FRONTEND_URL = "https://frontend.example";
     process.env.RESEND_API_KEY = "test-key-never-sent";
     process.env.RESEND_FROM_EMAIL = "PrintGo <bills@example.com>";
     deliveries.clear();
@@ -150,4 +152,17 @@ test("limits failed email requests per session", async () => {
     const result = await post({ sessionId: "limited", email: "a@example.com" });
     assert.equal(result.status, 429);
     assert.ok(Number(result.retryAfter) > 0);
+});
+
+
+test("the highlighted support link in both receipt formats binds the exact upload and session", async () => {
+    const { validSupportLink } = await import("../src/services/supportLink.js");
+    const bill = renderCustomerBill(row);
+    const url = new URL(bill.text.match(/https:\/\/frontend\.example\/support\/\?[^\s]+/)[0]);
+    const query = Object.fromEntries(url.searchParams);
+    assert.ok(bill.html.includes(url.href.replaceAll("&", "&amp;")));
+    assert.equal(query.receipt, row.id);
+    assert.equal(query.id, row.userSessionNumber);
+    assert.ok(validSupportLink(query));
+    assert.equal(validSupportLink({ ...query, receipt: "other" }), false);
 });
