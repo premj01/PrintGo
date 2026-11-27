@@ -10,6 +10,10 @@ const schema = new mongoose.Schema({
     status: { type: String, enum: statuses, default: "new" },
     email: { type: String, required: true, maxlength: 254 },
     message: { type: String, required: true, maxlength: 4000 },
+    replies: [{
+        _id: false, requestId: String, recipient: String, sender: String, operatorId: String,
+        message: String, ticketStatus: String, createdAt: Date, sentAt: Date, providerId: String,
+    }],
     notes: { type: String, maxlength: 4000, default: "" },
 }, { timestamps: true });
 schema.index({ recordId: 1, submissionId: 1 }, { unique: true });

@@ -6,7 +6,14 @@ const ticketId = "609abc12ef34567890abcdef";
 const ticket = { _id: ticketId, recordId: "receipt", sessionId: "session", __v: 0 };
 const row = { id: "receipt", userSessionNumber: "session", paymentAmount: 7,
     razorpayPaymentId: "pay", paymentStatus: "success", paymentMethod: "UPI", printStatus: "success" };
-let role, find, list, refundCalls, writes;
+let role, find, list, refundCalls, writes, emails, mailFails;
+mock.module("../src/services/mail.service.js", { namedExports: {
+    sendEmail: async (payload, key) => {
+        emails.push({ payload, key });
+        if (mailFails) throw new Error("Simulated timeout");
+        return "email-message";
+    },
+} });
 mock.module("../src/config/prisma.js", { defaultExport: { noAuthUser: {
     findFirst: async q => { find = q; return row; }, findMany: async () => [row],
     updateMany: async q => { writes.push(q); return { count: 1 }; },
@@ -18,7 +25,14 @@ mock.module("../src/models/supportTicket.model.js", { namedExports: {
     categories: ["General query", "Refund request", "Customer support"], statuses: ["new", "pending", "resolved"],
 }, defaultExport: {
     findById: () => ({ lean: async () => ticket }),
-    findOneAndUpdate: async (key, changes) => { writes.push({ key, changes }); return { id: ticketId, status: "new" }; },
+    updateOne: async (filter, changes) => {
+        const reply = ticket.replies.find(r => r.requestId === filter["replies.requestId"]);
+        reply.sentAt = changes.$set["replies.$.sentAt"];
+        reply.providerId = changes.$set["replies.$.providerId"];
+    },
+    findOneAndUpdate: async (key, changes) => {
+        if (changes.$push?.replies) { ticket.replies.push(changes.$push.replies); return ticket; }
+        writes.push({ key, changes }); return { id: ticketId, status: "new" }; },
     countDocuments: async () => 18,
     find: filter => {
         list = { filter };
@@ -34,6 +48,10 @@ const { default: admin } = await import("../src/modules/support/adminSupport.rou
 beforeEach(() => {
     process.env.SUPPORT_LINK_SECRET = "test-support";
     process.env.FRONTEND_URL = "https://frontend.example";
+    Object.assign(ticket, { email: "customer@example.com", status: "pending", replies: [], notes: "Private note" });
+    process.env.RESEND_API_KEY = "test";
+    process.env.RESEND_FROM_EMAIL = "support@example.com";
+    mailFails = false; emails = [];
     role = "superadmin"; find = undefined; writes = []; refundCalls = [];
 });
 function call(router, method, url, body = {}, query = {}, user = { id: ticketId, role: "superadmin" }) {
@@ -82,4 +100,28 @@ test("refund requires superadmin and confirmation of the linked receipt amount",
     assert.equal((await call(admin, "POST", path, { confirmAmount: 7, recordId: "other" })).code, 200);
     assert.deepEqual(find.where, { id: "receipt", userSessionNumber: "session" });
     assert.deepEqual(refundCalls[0], ["receipt", "support-admin", { amount: 7, ticketId, adminId: ticketId }]);
+});
+
+test("ticket replies snapshot the customer and status, preserve private notes, and retry with one delivery key", async () => {
+    const path = "/" + ticketId + "/replies";
+    const body = { requestId: "12688756-ef12-4123-9def-778899991234", version: 0,
+        message: "We are reviewing the missing pages.", to: "other@example.com" };
+    role = null;
+    assert.equal((await call(admin, "POST", path, body)).code, 403);
+    role = "service_person";
+    assert.equal((await call(admin, "POST", path, { ...body, version: 4 })).code, 409);
+    assert.equal((await call(admin, "POST", path, { ...body, message: " " })).code, 400);
+    assert.equal(emails.length, 0);
+    mailFails = true;
+    assert.equal((await call(admin, "POST", path, body)).code, 502);
+    mailFails = false;
+    assert.equal((await call(admin, "POST", path, body)).code, 200);
+    assert.equal((await call(admin, "POST", path, body)).code, 200);
+    assert.equal(emails.length, 2);
+    assert.deepEqual(emails[0], emails[1]);
+    assert.deepEqual(emails[0].payload.to, [ticket.email]);
+    assert.match(emails[0].payload.text, /Status: pending/);
+    assert.ok(!emails[0].payload.text.includes(ticket.notes));
+    assert.equal(ticket.replies.length, 1);
+    assert.ok(ticket.replies[0].sentAt);
 });

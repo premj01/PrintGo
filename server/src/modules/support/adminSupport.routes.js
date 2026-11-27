@@ -1,3 +1,4 @@
+import { sendEmail } from "../../services/mail.service.js";
 import express from "express";
 import mongoose from "mongoose";
 import Ticket, { categories, statuses } from "../../models/supportTicket.model.js";
@@ -69,6 +70,44 @@ router.patch("/:id/session/:record", async (req, res) => {
         updatedAt: new Date(version) }, data: { fileName, paymentMethod } });
     if (!changed.count) return res.status(409).json({ message: "Session record changed or unavailable. Reopen the ticket." });
     res.json({ success: true });
+});
+
+router.post("/:id/replies", async (req, res) => {
+    const { requestId, message, version } = req.body || {};
+    if (typeof requestId !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(requestId) ||
+        typeof message !== "string" || !message.trim() || message.length > 4000 || !Number.isSafeInteger(version)) {
+        return res.status(400).json({ message: "Enter a message of up to 4,000 characters." });
+    }
+    const ticket = req.ticket;
+    const existingReply = t => t?.replies?.find(r => r.requestId === requestId);
+    let reply = existingReply(ticket);
+    if (!reply) {
+        if (ticket.__v !== version) return res.status(409).json({ message: "The ticket changed. Refresh before sending." });
+        if (!process.env.RESEND_FROM_EMAIL || !process.env.RESEND_API_KEY) return res.status(503).json({ message: "Email service is not configured." });
+        const draft = { requestId, message: message.trim(), recipient: ticket.email, sender: process.env.RESEND_FROM_EMAIL,
+            ticketStatus: ticket.status, operatorId: req.user.id, createdAt: new Date() };
+        const saved = await Ticket.findOneAndUpdate({ _id: ticket._id, __v: version, "replies.requestId": { $ne: requestId } },
+            { $push: { replies: draft } }, { new: true });
+        reply = existingReply(saved || await Ticket.findById(ticket._id).lean());
+    }
+    if (!reply || reply.message !== message.trim()) return res.status(409).json({ message: "This draft changed. Refresh before sending." });
+    if (reply.providerId) return res.json({ sentAt: reply.sentAt });
+    if (reply.recipient !== ticket.email || reply.ticketStatus !== ticket.status ||
+        Date.now() - new Date(reply.createdAt).getTime() >= 23 * 3600000) {
+        return res.status(409).json({ message: "This reply can no longer be retried. Check its delivery before composing another." });
+    }
+    try {
+        const providerId = await sendEmail({ from: reply.sender, to: [reply.recipient],
+            subject: `PrintGo support · Ticket ${ticket._id}`,
+            text: `${reply.message}\n\nTicket: ${ticket._id}\nStatus: ${reply.ticketStatus}\nPrintGo Support`,
+        }, `ticket-reply/${ticket._id}/${requestId}`);
+        const sentAt = new Date();
+        await Ticket.updateOne({ _id: ticket._id, "replies.requestId": requestId },
+            { $set: { "replies.$.sentAt": sentAt, "replies.$.providerId": providerId } });
+        res.json({ sentAt });
+    } catch (error) {
+        res.status(error.statusCode || 502).json({ message: "Email submission is unconfirmed. Retry this reply to check or finish sending." });
+    }
 });
 
 router.post("/:id/refund", async (req, res) => {

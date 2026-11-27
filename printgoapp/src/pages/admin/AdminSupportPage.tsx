@@ -1,3 +1,6 @@
+import { ArrowLeft, ChevronDown, CreditCard, SlidersHorizontal, RotateCcw } from "lucide-react";
+import TicketConversation, { type SupportTicket as Ticket } from "./TicketConversation";
+import "./ticket-detail.css";
 import { useEffect, useState, type FormEvent } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { useAdminAuth } from "@/contexts/AdminAuthContext";
@@ -7,9 +10,7 @@ const base = "/admin/support-tickets";
 const field = "block w-full rounded border border-neutral-700 bg-neutral-900 px-3 py-2 text-white";
 const button = "rounded border border-neutral-600 px-4 py-2 hover:bg-neutral-800 disabled:opacity-40";
 const date = (s: string) => new Date(s).toLocaleString();
-type Ticket = { _id: string; recordId: string; sessionId: string; category: string; email: string; message: string;
-    status: string; notes: string; createdAt: string; updatedAt: string; __v: number };
-type SessionRow = { id: string; fileName: string | null; paymentMethod: string | null; paymentAmount: number | null;
+type SessionRow = { printStatus?: string; kioskId?: string; id: string; fileName: string | null; paymentMethod: string | null; paymentAmount: number | null;
     paymentStatus: string; refundStatus: string | null; refundId: string | null; razorpayPaymentId: string | null; updatedAt: string };
 type Detail = { ticket: Ticket; session: SessionRow[] };
 type Page = { tickets: Ticket[]; pages: number; total: number };
@@ -81,35 +82,52 @@ function TicketDetail({ id }: { id: string }) {
         return Object.fromEntries(new FormData(event.currentTarget));
     }
     const t = data?.ticket;
-    return <section className="max-w-4xl space-y-5"><Link className="text-blue-300 underline" to={base + "?" + params}>Back to support tickets</Link>
-        <h1 className="text-2xl font-semibold">Ticket details</h1>
-        {error && <p role="alert" className="text-red-300">{error}</p>}{notice && <p role="status">{notice}</p>}
+    const receipt = data?.session.find(r => r.id === t?.recordId);
+    const ordered = data ? [...data.session].sort((a, b) => Number(b.id === t?.recordId) - Number(a.id === t?.recordId)) : [];
+    return <section className="ticket-case">
+        <Link className="case-back" to={base + "?" + params}><ArrowLeft size={15} /> Support tickets</Link>
+        {error && <p role="alert" className="case-error">{error}</p>}{notice && <p role="status" className="case-success">{notice}</p>}
         {!t && !error && <p>Loading ticket…</p>}
-        {t && <><p className="break-all text-sm text-neutral-400">Ticket {t._id} · Created {date(t.createdAt)} · Updated {date(t.updatedAt)}</p>
-            <form key={t.updatedAt} className="grid gap-4 sm:grid-cols-2" onSubmit={e => void update("", { ...values(e), version: t.__v })}>
-                <label>Status<select className={field} name="status" defaultValue={t.status}>{ticketStates.map(x => <option key={x}>{x}</option>)}</select></label>
-                <label>Category<select className={field} name="category" defaultValue={t.category}>{categories.map(x => <option key={x}>{x}</option>)}</select></label>
-                <label className="sm:col-span-2">Reply email<input className={field} name="email" type="email" required maxLength={254} defaultValue={t.email} /></label>
-                <label className="sm:col-span-2">Customer message<textarea className={field} name="message" rows={4} required maxLength={4000} defaultValue={t.message} /></label>
-                <label className="sm:col-span-2">Internal notes<textarea className={field} name="notes" rows={3} maxLength={4000} defaultValue={t.notes} /></label>
-                <button className={button} disabled={busy}>Save ticket</button></form>
-            <h2 className="pt-3 text-xl font-semibold">Session records</h2><p className="break-all text-sm">{t.sessionId}</p>
-            {data?.session.map(r => <article key={r.id} className="space-y-3 rounded border border-neutral-700 p-4">
-                <h3 className="font-semibold">{r.id === t.recordId ? "Receipt transaction" : "Other session record"} · {r.paymentAmount == null ? "Unpaid" : money(r.paymentAmount)}</h3>
-                <details><summary className="cursor-pointer">Transaction and print details</summary>
-                    <dl className="my-3 text-sm">{Object.entries(r).map(([k,v]) => <div className="grid grid-cols-[minmax(8rem,1fr)_2fr] gap-2 border-b border-neutral-800 py-1" key={k}>
-                        <dt>{k}</dt><dd className="whitespace-pre-wrap break-all">{v == null ? "—" : typeof v === "object" ? JSON.stringify(v, null, 2) : String(v)}</dd></div>)}</dl></details>
-                <form key={r.updatedAt} className="grid gap-3 sm:grid-cols-2" onSubmit={e => { const v = values(e); void update("/session/" + r.id, {
-                    fileName: v.fileName || null, paymentMethod: v.paymentMethod || null, version: r.updatedAt }); }}>
-                    <label>File name<input name="fileName" className={field} maxLength={255} defaultValue={r.fileName || ""} /></label>
-                    <label>Payment method<input name="paymentMethod" className={field} maxLength={255} defaultValue={r.paymentMethod || ""} /></label>
-                    <button className={button} disabled={busy}>Save session details</button></form>
-                {user?.role === "superadmin" && r.id === t.recordId && r.paymentAmount != null && r.paymentAmount > 0 && r.razorpayPaymentId && r.paymentStatus === "success" && !r.refundStatus && !r.refundId &&
-                    <button className={button} disabled={busy} onClick={() => {
-                        if (window.confirm(`Refund ${money(r.paymentAmount!)} to the original payment method for ${r.razorpayPaymentId}? This submits a real refund.`))
-                            void update("/refund", { confirmAmount: r.paymentAmount }, true);
-                    }}>Refund {money(r.paymentAmount)}</button>}
-            </article>)}</>}
+        {t && <>
+            <header className="case-header"><div><div className="case-ref">Ticket #{t._id.slice(-8).toUpperCase()}</div>
+                <h1>{t.category}</h1><p className="case-meta">Opened {date(t.createdAt)}</p></div>
+                <span className={"case-status status-" + t.status}><i />{t.status}</span></header>
+            <div className="case-grid"><div className="case-column">
+                <TicketConversation ticket={t} token={token} refresh={() => setReload(n => n + 1)} />
+                <details className="case-panel"><summary className="case-panel-title"><SlidersHorizontal size={18} />Session records <span>{ordered.length}</span><ChevronDown size={16} /></summary>
+                    <div className="case-inner"><p className="case-meta">Session {t.sessionId}</p>
+                        {ordered.map(r => <div className="case-record" key={r.id}><h3>{r.id === t.recordId ? "Receipt transaction" : "Other session record"}</h3>
+                            <details><summary>View all fields</summary><dl>{Object.entries(r).map(([k,v]) => <div key={k}><dt>{k}</dt>
+                                <dd>{v == null ? "—" : typeof v === "object" ? JSON.stringify(v, null, 2) : String(v)}</dd></div>)}</dl></details>
+                            <form key={r.updatedAt} onSubmit={e => { const v = values(e); void update("/session/" + r.id, {
+                                fileName: v.fileName || null, paymentMethod: v.paymentMethod || null, version: r.updatedAt }); }}>
+                                <label>File name<input name="fileName" maxLength={255} defaultValue={r.fileName || ""} /></label>
+                                <label>Payment method<input name="paymentMethod" maxLength={255} defaultValue={r.paymentMethod || ""} /></label>
+                                <button className="case-secondary" disabled={busy}>Save session details</button></form>
+                        </div>)}</div></details>
+            </div><aside className="case-column">
+                {receipt && <section className="case-panel"><h2 className="case-panel-title"><CreditCard size={18} />Payment</h2>
+                    <div className="case-inner"><strong className="case-amount">{receipt.paymentAmount == null ? "Unpaid" : money(receipt.paymentAmount)}</strong>
+                        <dl>{Object.entries({ Method: receipt.paymentMethod, Payment: receipt.paymentStatus, Print: receipt.printStatus,
+                            Refund: receipt.refundStatus || "None", Kiosk: receipt.kioskId }).map(([k,v]) => <div key={k}><dt>{k}</dt><dd>{v?.replace(/[-_]/g, " ") || "—"}</dd></div>)}</dl>
+                        {user?.role === "superadmin" && receipt.paymentAmount != null && receipt.paymentAmount > 0 && receipt.razorpayPaymentId &&
+                            receipt.paymentStatus === "success" && !receipt.refundStatus && !receipt.refundId &&
+                            <button className="case-refund" disabled={busy} onClick={() => {
+                                if (window.confirm(`Refund ${money(receipt.paymentAmount!)} to the original payment method for ${receipt.razorpayPaymentId}? This submits a real refund.`))
+                                    void update("/refund", { confirmAmount: receipt.paymentAmount }, true);
+                            }}><RotateCcw size={15} /> Refund {money(receipt.paymentAmount)}</button>}
+                    </div></section>}
+                <section className="case-panel"><h2 className="case-panel-title"><SlidersHorizontal size={18} />Ticket settings</h2>
+                    <form key={t.__v} className="case-inner" onSubmit={e => void update("", { ...values(e), version: t.__v })}>
+                        <label>Status<select name="status" defaultValue={t.status}>{ticketStates.map(x => <option key={x}>{x}</option>)}</select></label>
+                        <label>Category<select name="category" defaultValue={t.category}>{categories.map(x => <option key={x}>{x}</option>)}</select></label>
+                        <label>Internal notes<textarea name="notes" rows={3} maxLength={4000} defaultValue={t.notes} /></label>
+                        <details><summary>Edit customer details</summary><label>Reply email<input name="email" type="email" required maxLength={254} defaultValue={t.email} /></label>
+                            <label>Customer message<textarea name="message" rows={4} required maxLength={4000} defaultValue={t.message} /></label></details>
+                        <button className="case-secondary" disabled={busy}>Save ticket</button>
+                    </form></section>
+            </aside></div>
+        </>}
     </section>;
 }
 export default function AdminSupportPage() {

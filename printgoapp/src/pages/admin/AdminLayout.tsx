@@ -11,6 +11,7 @@ export function AdminLayout() {
     // Protect routes
     if (!user) return <Navigate to="/admin/login" replace />;
 
+    const ticketDetail = location.pathname.startsWith("/admin/support-tickets/");
     const navItems = [
         { name: "Dashboard", path: "/admin", icon: LayoutDashboard },
         { name: "Regions", path: "/admin/regions", icon: Map },
@@ -23,19 +24,19 @@ export function AdminLayout() {
     }
 
     return (
-        <div className="min-h-screen flex bg-neutral-900 text-neutral-200">
+        <div className={`min-h-screen flex bg-neutral-900 text-neutral-200 ${ticketDetail ? "max-md:flex-col" : ""}`}>
             {/* Sidebar */}
-            <aside className="w-64 bg-neutral-950 border-r border-neutral-800 flex flex-col">
+            <aside className={`w-64 bg-neutral-950 border-r border-neutral-800 flex flex-col ${ticketDetail ? "max-md:w-full" : ""}`}>
                 <div className="p-6 border-b border-neutral-800">
                     <h1 className="text-xl font-bold flex items-center gap-2 text-white">
                         <Server className="w-6 h-6 text-blue-500" /> PrintGo Admin
                     </h1>
                 </div>
 
-                <nav className="flex-1 p-4 space-y-2">
+                <nav className={ticketDetail ? "flex-1 p-4 md:space-y-2 max-md:flex max-md:overflow-x-auto" : "flex-1 p-4 space-y-2"}>
                     {navItems.map(item => {
                         const Icon = item.icon;
-                        const isActive = location.pathname === item.path;
+                        const isActive = location.pathname === item.path || (ticketDetail && item.path === "/admin/support-tickets");
                         return (
                             <Link
                                 key={item.path}
@@ -49,7 +50,7 @@ export function AdminLayout() {
                     })}
                 </nav>
 
-                <div className="p-4 border-t border-neutral-800">
+                <div className={`p-4 border-t border-neutral-800 ${ticketDetail ? "max-md:py-1 max-md:flex max-md:items-center max-md:justify-between" : ""}`}>
                     <div className="px-4 py-2 mb-2 text-sm text-neutral-400">
                         Logged in as: <span className="text-white block font-medium truncate">{user.username}</span>
                         <span className="text-xs uppercase bg-neutral-800 px-2 py-1 rounded inline-block mt-1">{user.role}</span>
@@ -66,7 +67,7 @@ export function AdminLayout() {
 
             {/* Main Content */}
             <main className="flex-1 flex flex-col min-w-0 overflow-hidden">
-                <div className="flex-1 overflow-y-auto p-8">
+                <div className={`flex-1 overflow-y-auto p-8 ${ticketDetail ? "max-md:p-4" : ""}`}>
                     <Outlet />
                 </div>
             </main>

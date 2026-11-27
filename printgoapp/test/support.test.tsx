@@ -35,3 +35,22 @@ it("requires confirmation before submitting the linked receipt refund", async ()
     await waitFor(() => expect(request).toHaveBeenCalledWith(expect.objectContaining({ method: "post", url: "/admin/support-tickets/tick/refund", data: { confirmAmount: 7 } })));
     expect(confirm).toHaveBeenCalledTimes(2);
 });
+
+
+it("lets an operator edit a template and sends only on explicit submission", async () => {
+    const ticket = { _id: "tick", recordId: "record", sessionId: "session", email: "customer@example.com",
+        category: "General query", message: "What happened to my job?", notes: "Internal", status: "pending",
+        createdAt: "2026-11-01", updatedAt: "2026-11-01", __v: 2 };
+    vi.spyOn(supportApi, "get").mockResolvedValue({ data: { ticket, session: [] } });
+    const post = vi.spyOn(supportApi, "post").mockResolvedValue({ data: { sentAt: "2026-11-02" } });
+    render(<MemoryRouter initialEntries={["/admin/support-tickets/tick"]}><Routes><Route path="/admin/support-tickets/:id" element={<AdminSupportPage />} /></Routes></MemoryRouter>);
+    fireEvent.change(await screen.findByLabelText("Message template"), { target: { value: "Refund review" } });
+    const message = screen.getByLabelText("Reply message") as HTMLTextAreaElement;
+    expect(message.value).toContain("refund request");
+    fireEvent.change(message, { target: { value: "We are checking your missing pages." } });
+    expect(post).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Send reply" }));
+    await screen.findByText("Reply sent to customer@example.com.");
+    expect(post).toHaveBeenCalledWith("/admin/support-tickets/tick/replies",
+        expect.objectContaining({ version: 2, message: "We are checking your missing pages." }), expect.anything());
+});
